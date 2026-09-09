@@ -46,11 +46,17 @@ setups = [(tag, n) for tag in surrogate_tags for n in design_sizes]
 num_reps = 200
 
 # Replicate setup settings (constant across setups; n_design/tag filled per job)
+#   jitter: added to the diagonal of the GP training and predictive covariances.
+#   With the fitted noise sd at its lower bound (1e-6) the 601-point predictive
+#   covariance of the log-density GP is not numerically positive definite at
+#   N = 24 without it (negative eigenvalues down to -3e-3 over 30 replicates);
+#   1e-4 was the smallest power of ten that was positive definite in every
+#   replicate scanned, and it perturbs J and B_0 by at most 5e-5.
 base_setup_kwargs: dict[str, Any] = {
     'n_grid': 601,
     'n_design': None,
     'surrogate_tag': None,
-    'surrogate_settings': {'jitter': 0.0, 'verbose': False},
+    'surrogate_settings': {'jitter': 1e-4, 'verbose': False},
 }
 
 # Replicate run settings
