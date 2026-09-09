@@ -84,15 +84,16 @@ def load_rep(rep_dir):
 # -----------------------------------------------------------------------------
 
 def panel_target(rep, ax, gp_colors, interval_prob=0.95):
-    """Row 1: the emulated target with GP mean, band, design points and truth."""
+    """
+    Row 1: the emulated target with GP mean, band, design points and truth.
+    For the forward model `ax` may be a list of one axis per output (see
+    `panel_target_fwd`); a single axis then shows only the first output.
+    """
     x, mu, sd = rep['x'], rep['mu'], np.sqrt(rep['s2'])
     true = rep['summary']['target_true']
     if rep['tag'] == 'fwd':
-        for p in range(mu.shape[0]):
-            plot_gp_1d(x=x, mean=mu[p], sd=sd[p], colors=gp_colors,
-                       points=rep['design_x'] if p == 0 else None,
-                       true_y=true[:, p], interval_prob=interval_prob, ax=ax)
-        ax.set_ylabel(LABEL_FWD)
+        axes = list(ax) if isinstance(ax, (list, tuple, np.ndarray)) else [ax]
+        return panel_target_fwd(rep, axes, gp_colors, interval_prob=interval_prob)
     elif rep['tag'] == 'loglik':
         plot_gp_1d(x=x, mean=mu[0], sd=sd[0], colors=gp_colors, points=rep['design_x'],
                    true_y=true[:, 0], interval_prob=interval_prob, ax=ax)
@@ -105,6 +106,26 @@ def panel_target(rep, ax, gp_colors, interval_prob=0.95):
                               points=rep['design_x'], true_y=true[:, 0], ax=ax)
         ax.set_ylabel(LABEL_LOGDENS)
     return ax
+
+
+def panel_target_fwd(rep, axes, gp_colors, interval_prob=0.95):
+    """
+    Forward-model target: one panel per output G_p(theta) = cos(theta t_p),
+    each with GP mean, band, design points and truth, labelled by t_p.
+    """
+    x, mu, sd = rep['x'], rep['mu'], np.sqrt(rep['s2'])
+    true = rep['summary']['target_true']
+    t_obs = np.asarray(rep['setup']['t_obs']).ravel()
+    n_show = min(len(axes), mu.shape[0])
+    for p in range(n_show):
+        ax = axes[p]
+        plot_gp_1d(x=x, mean=mu[p], sd=sd[p], colors=gp_colors, points=rep['design_x'],
+                   true_y=true[:, p], interval_prob=interval_prob, ax=ax)
+        ax.set_ylabel(rf'$\mathcal{{G}}_{p + 1}(\theta)$')
+        ax.text(0.98, 0.8, rf'$t_{p + 1} = {t_obs[p]:g}$', transform=ax.transAxes,
+                ha='right', va='center', fontsize='small')
+        ax.tick_params(labelbottom=False)
+    return axes
 
 
 def panel_logdens(rep, ax, gp_colors, **kwargs):
@@ -182,19 +203,30 @@ def plot_pushforward_figure(rep_dirs: dict, interval_prob=0.95, figsize_per=(4.0
     tags = [t for t in ARM_ORDER if t in rep_dirs]
     reps = {t: load_rep(rep_dirs[t]) for t in tags}
 
-    fig, axes = plt.subplots(nrows=4, ncols=len(tags),
-                             figsize=(figsize_per[0] * len(tags), figsize_per[1] * 4),
-                             sharex='col', squeeze=False, constrained_layout=True)
+    fig = plt.figure(figsize=(figsize_per[0] * len(tags), figsize_per[1] * 4), constrained_layout=True)
+    gs = fig.add_gridspec(nrows=4, ncols=len(tags))
+    axes = np.empty((4, len(tags)), dtype=object)
     rows = [panel_target, panel_logdens, panel_dens, panel_post]
     for j, tag in enumerate(tags):
-        for i, fn in enumerate(rows):
-            ax = axes[i, j]
-            if i == 0 and tag != 'fwd':
-                ax.axis('off')
-                continue
-            fn(reps[tag], ax, gp_colors, interval_prob=interval_prob)
+        # rows 2-4 share the x axis within a column
+        for i in (1, 2, 3):
+            axes[i, j] = fig.add_subplot(gs[i, j], sharex=axes[1, j] if i > 1 else None)
+        if tag == 'fwd':
+            # the target row of the forward-model column holds one sub-panel per output
+            n_out = reps[tag]['mu'].shape[0]
+            sub = gs[0, j].subgridspec(n_out, 1, hspace=0.05)
+            sub_axes = [fig.add_subplot(sub[p, 0], sharex=axes[1, j]) for p in range(n_out)]
+            panel_target_fwd(reps[tag], sub_axes, gp_colors, interval_prob=interval_prob)
+            axes[0, j] = sub_axes[0]
+        else:
+            axes[0, j] = fig.add_subplot(gs[0, j])
+            axes[0, j].axis('off')
+        for i in (1, 2, 3):
+            rows[i](reps[tag], axes[i, j], gp_colors, interval_prob=interval_prob)
             if j > 0:
-                ax.set_ylabel('')
+                axes[i, j].set_ylabel('')
+            if i < 3:
+                axes[i, j].tick_params(labelbottom=False)
         axes[0, j].set_title(ARM_TITLES[tag])
         axes[-1, j].set_xlabel(LABEL_THETA)
     return fig, axes
