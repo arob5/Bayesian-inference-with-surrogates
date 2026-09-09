@@ -74,9 +74,31 @@ def load_rep(rep_dir):
         'dens': dens, 'post_dens': post_dens,
         'mu': dens['mu'], 's2': dens['s2'],
         'design_x': np.asarray(setup['design_x']).ravel(),
+        'design_y_fwd': np.asarray(setup['design_y_fwd']),
+        'design_y_log_dens': np.asarray(setup['design_y_log_dens']).ravel(),
         'theta0': float(np.asarray(setup['theta0']).ravel()[0]),
         'setup': setup, 'summary': summary,
     }
+
+
+# -----------------------------------------------------------------------------
+# Design-point marks
+# -----------------------------------------------------------------------------
+
+def add_design_marks(ax, x_design, y_design=None, color='#888888'):
+    """
+    Mark the design locations. With `y_design` the design points are drawn as
+    dots at their observed values (on the curve the GP interpolates); without
+    it a rug of short ticks is drawn along the bottom axis.
+    """
+    x_design = np.asarray(x_design).ravel()
+    if y_design is not None:
+        ax.plot(x_design, np.asarray(y_design).ravel(), linestyle='none', marker='o',
+                markersize=6, color=color, markeredgecolor='white', markeredgewidth=0.8, zorder=5)
+    else:
+        ax.plot(x_design, np.zeros_like(x_design), linestyle='none', marker='|',
+                markersize=10, markeredgewidth=1.5, color=color,
+                transform=ax.get_xaxis_transform(), clip_on=False, zorder=5)
 
 
 # -----------------------------------------------------------------------------
@@ -95,7 +117,7 @@ def panel_target(rep, ax, gp_colors, interval_prob=0.95):
         axes = list(ax) if isinstance(ax, (list, tuple, np.ndarray)) else [ax]
         return panel_target_fwd(rep, axes, gp_colors, interval_prob=interval_prob)
     elif rep['tag'] == 'loglik':
-        plot_gp_1d(x=x, mean=mu[0], sd=sd[0], colors=gp_colors, points=rep['design_x'],
+        plot_gp_1d(x=x, mean=mu[0], sd=sd[0], colors=gp_colors,
                    true_y=true[:, 0], interval_prob=interval_prob, ax=ax)
         ax.set_ylabel(LABEL_LOGDENS)
     else:
@@ -103,8 +125,9 @@ def panel_target(rep, ax, gp_colors, interval_prob=0.95):
         stats = clipped_gaussian_band_stats(mu[0], sd[0], b, interval_prob=interval_prob)
         plot_marginal_pred_1d(x=x, mean=np.asarray(stats['mean']), lower=np.asarray(stats['lower']),
                               upper=np.asarray(stats['upper']), colors=gp_colors,
-                              points=rep['design_x'], true_y=true[:, 0], ax=ax)
+                              true_y=true[:, 0], ax=ax)
         ax.set_ylabel(LABEL_LOGDENS)
+    add_design_marks(ax, rep['design_x'], rep['design_y_log_dens'], color=gp_colors['points'])
     return ax
 
 
@@ -119,8 +142,9 @@ def panel_target_fwd(rep, axes, gp_colors, interval_prob=0.95):
     n_show = min(len(axes), mu.shape[0])
     for p in range(n_show):
         ax = axes[p]
-        plot_gp_1d(x=x, mean=mu[p], sd=sd[p], colors=gp_colors, points=rep['design_x'],
+        plot_gp_1d(x=x, mean=mu[p], sd=sd[p], colors=gp_colors,
                    true_y=true[:, p], interval_prob=interval_prob, ax=ax)
+        add_design_marks(ax, rep['design_x'], rep['design_y_fwd'][:, p], color=gp_colors['points'])
         ax.set_ylabel(rf'$\mathcal{{G}}_{p + 1}(\theta)$')
         ax.text(0.98, 0.8, rf'$t_{p + 1} = {t_obs[p]:g}$', transform=ax.transAxes,
                 ha='right', va='center', fontsize='small')
@@ -133,8 +157,9 @@ def panel_logdens(rep, ax, gp_colors, **kwargs):
     s = rep['summary']
     exact = rep['dens']['exact'] + float(s['exact_log_dens_shift'])
     plot_marginal_pred_1d(x=rep['x'], mean=s['traj_logdens_mean'], lower=s['traj_logdens_lower'],
-                          upper=s['traj_logdens_upper'], colors=gp_colors,
-                          points=rep['design_x'], true_y=exact, ax=ax)
+                          upper=s['traj_logdens_upper'], colors=gp_colors, true_y=exact, ax=ax)
+    add_design_marks(ax, rep['design_x'], rep['design_y_log_dens'] + float(s['exact_log_dens_shift']),
+                     color=gp_colors['points'])
     ax.set_ylabel(LABEL_LOGDENS)
     return ax
 
@@ -144,19 +169,22 @@ def panel_dens(rep, ax, gp_colors, interval_prob=0.95):
     x, mu, sd = rep['x'], rep['mu'][0], np.sqrt(rep['s2'][0])
     s = rep['summary']
     exact = rep['dens']['exact'] + float(s['exact_log_dens_shift'])
+    y_design = rep['design_y_log_dens'] + float(s['exact_log_dens_shift'])
     if rep['tag'] == 'loglik':
-        plot_lognorm_1d(x=x, mean=mu, sd=sd, colors=gp_colors, points=rep['design_x'],
+        plot_lognorm_1d(x=x, mean=mu, sd=sd, colors=gp_colors,
                         true_y=exact, interval_prob=interval_prob, ax=ax)
+        add_design_marks(ax, rep['design_x'], y_design, color=gp_colors['points'])
     elif rep['tag'] == 'clip':
         stats = clipped_lognormal_band_stats(mu, sd, s['log_dens_upper_bound'], interval_prob=interval_prob)
         plot_marginal_pred_1d(x=x, mean=np.asarray(stats['mean']), lower=np.asarray(stats['lower']),
-                              upper=np.asarray(stats['upper']), colors=gp_colors,
-                              points=rep['design_x'], true_y=exact, ax=ax)
+                              upper=np.asarray(stats['upper']), colors=gp_colors, true_y=exact, ax=ax)
+        add_design_marks(ax, rep['design_x'], y_design, color=gp_colors['points'])
         format_log10_axis(ax, axis='y')
     else:
         plot_marginal_pred_1d(x=x, mean=np.exp(rep['dens']['eup']),
                               lower=np.exp(s['traj_logdens_lower']), upper=np.exp(s['traj_logdens_upper']),
-                              colors=gp_colors, points=rep['design_x'], true_y=np.exp(exact), ax=ax)
+                              colors=gp_colors, true_y=np.exp(exact), ax=ax)
+        add_design_marks(ax, rep['design_x'], np.exp(y_design), color=gp_colors['points'])
     ax.set_ylabel(LABEL_DENS)
     return ax
 
@@ -167,7 +195,8 @@ def panel_post(rep, ax, gp_colors, **kwargs):
     # the stored quantiles are on the log scale (see trajectory_band_stats)
     plot_marginal_pred_1d(x=rep['x'], mean=np.exp(s['traj_post_logmean']), lower=np.exp(s['traj_post_lower']),
                           upper=np.exp(s['traj_post_upper']), colors=gp_colors,
-                          points=rep['design_x'], true_y=rep['post_dens']['exact'], ax=ax)
+                          true_y=rep['post_dens']['exact'], ax=ax)
+    add_design_marks(ax, rep['design_x'], color=gp_colors['points'])
     ax.set_ylabel(LABEL_POST)
     return ax
 
@@ -175,7 +204,8 @@ def panel_post(rep, ax, gp_colors, **kwargs):
 def panel_post_approx(rep, ax, post_colors, **kwargs):
     """Exact / plug-in mean / EUP / EP normalized densities with design points."""
     z = [rep['post_dens'][nm] for nm in APPROX_NAMES]
-    rep['grid'].plot(z=z, titles=list(APPROX_NAMES), points=rep['design_x'], colors=post_colors, ax=ax)
+    rep['grid'].plot(z=z, titles=list(APPROX_NAMES), colors=post_colors, ax=ax)
+    add_design_marks(ax, rep['design_x'], color=post_colors.get('aux', '#888888'))
     ax.axvline(rep['theta0'], color=post_colors.get('aux', '#888888'), linestyle=':', linewidth=1.5)
     ax.set_ylabel(LABEL_POST)
     return ax
