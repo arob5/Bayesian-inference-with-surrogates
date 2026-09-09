@@ -7,14 +7,13 @@ import jax.random as jr
 from gpjax import Dataset
 from gpjax.gps import Prior as GPPrior
 from numpyro.distributions import MultivariateNormal
-from jax.scipy.special import logsumexp
 
 from uncprop.custom_types import Array, ArrayLike, PRNGKey
 from uncprop.core.distribution import Distribution, DistributionFromDensity
 from uncprop.core.inverse_problem import Posterior
 from uncprop.utils.gpjax_models import construct_gp, train_gp_hyperpars
 from uncprop.utils.gpjax_multioutput import BatchedRBF
-from uncprop.utils.grid import normalize_density_over_grid, Grid
+from uncprop.utils.grid import Grid, estimate_ep_grid
 from uncprop.core.surrogate import (
     GPJaxSurrogate,
     SurrogateDistribution,
@@ -181,24 +180,6 @@ class VSEMPosteriorSurrogate(SurrogateDistribution):
         return DistributionFromDensity(log_dens=log_dens, dim=input_dim)
 
 
-def _estimate_ep_grid(logpi_samples: Array, cell_area: float | None) -> Array:
-    """
-    Estimate E_f[ pi(u_j; f) / Z(f) ] at grid nodes using Monte Carlo samples of log-densities.
-
-    Args:
-        logpi_samples: ndarray of shape (S, M). Row s contains [ell_j(f^{(s)})]_{j=1..M},
-                       where ell_j = log pi(u_j; f^{(s)}).
-                       S = number of Monte Carlo samples, M = number of grid nodes.
-        cell_area: area of one grid cell, assumed constant across cells.
-
-    Returns:
-        ep: ndarray of shape (M,), log{ E_f[ pi(u_j;f)/Z(f) ] }.
-        Notice that this is the log of the Monte Carlo estimate.
-    """
-    logp, _ = normalize_density_over_grid(logpi_samples, cell_area=cell_area, return_log=True)
-    n_densities, _ = logp.shape
-
-    # log of normalized ep density 
-    log_ep = logsumexp(logp, axis=0) - jnp.log(n_densities) # (n_densities,)
-
-    return log_ep
+# Backwards-compatible alias: the shared implementation now lives in
+# uncprop.utils.grid.estimate_ep_grid.
+_estimate_ep_grid = estimate_ep_grid
