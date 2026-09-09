@@ -140,7 +140,10 @@ class FrequencyReplicate(Replicate):
                  collapse_threshold: float = 1e-2,
                  mode_rel_height: float = 0.05,
                  band_prob: float = 0.95,
-                 n_save_traj: int = 0,
+                 tier2: Mapping[str, int] | None = None,
+                 illustrative: bool = False,
+                 n_save_traj: int = 200,
+                 dial_t_grid: tuple[float, ...] = tuple(np.round(np.arange(0.0, 1.51, 0.1), 2)),
                  **kwargs):
         """
         Run the replicate. Saves to `out_dir`:
@@ -152,10 +155,16 @@ class FrequencyReplicate(Replicate):
             rep_summary.npz     trajectory quantile bands for per-replicate plots
             setup_info.npz      theta0, y, design, fitted hyperparameters
             grid_info.npz       grid specification
-            trajectories.npz    (only if n_save_traj > 0) first n_save_traj trajectories
+            maps.npz            (illustrative replicates only) discrepancy and leverage maps,
+                                exact log ratios, Tier 2 pointwise estimates, variance-dial curves
+            trajectories.npz    (illustrative replicates only) first n_save_traj trajectories
+
+        `tier2` holds the sample sizes of the Tier 2 diagnostic: M plug-in samples
+        (grid cells drawn with replacement from pi^mean) and K joint emulator draws.
         """
         out_dir = Path(out_dir)
-        key_ep, _ = jr.split(key)
+        key_ep, key_tier2 = jr.split(key)
+        tier2 = {'M': 400, 'K': 3000, **(tier2 or {})}
         x = self.grid.flat_grid
         cell_area = self.grid.cell_area
         surr = self.posterior_surrogate
@@ -182,6 +191,20 @@ class FrequencyReplicate(Replicate):
                                                 collapse_threshold=collapse_threshold,
                                                 mode_rel_height=mode_rel_height)
         diagnostics['n_traj'] = n_traj
+
+        # --- Tier 0/1 (log-density arms), Tier 2 (all arms), leverage, island threshold ---
+        maps = {}
+        diagnostics.update(self._compute_tier_diagnostics(key_tier2, F, log_p, log_dens_grid,
+                                                          cell_area, tier2, maps))
+
+        # --- variance-dial curves (illustrative replicates, log-density GP only) ---
+        if illustrative and self.surrogate_tag == 'loglik':
+            island_mask = maps['island_mask']
+            dial = diag.variance_dial(F=np.asarray(F), mu=np.asarray(self.surrogate_pred.mean).ravel(),
+                                      p_mean=np.exp(np.asarray(log_p['mean'])),
+                                      theta=np.asarray(x).ravel(), region_mask=island_mask,
+                                      t_grid=np.asarray(dial_t_grid), cell_area=cell_area)
+            maps.update({f'dial_{k}': v for k, v in dial.items()})
 
         # --- trajectory summaries for per-replicate plots ---
         rep_summary = self._summarize_trajectories(F, cell_area, band_prob)
@@ -211,7 +234,8 @@ class FrequencyReplicate(Replicate):
                   design_y_fwd=self.design_fwd.y,
                   design_y_log_dens=self.design_log_dens.y.ravel(),
                   **{f'gp_{k}': v for k, v in self.fit_info.items()})
-        if n_save_traj > 0:
+        if illustrative:
+            jnp.savez(out_dir / 'maps.npz', **{k: np.asarray(v) for k, v in maps.items()})
             jnp.savez(out_dir / 'trajectories.npz', F=F[:n_save_traj])
 
         return None
@@ -263,6 +287,88 @@ class FrequencyReplicate(Replicate):
         s2 = np.asarray(jnp.atleast_2d(self.surrogate_pred.variance))   # (q, M)
         d['max_s2'] = float(s2.max())
         d['mean_s2_plugin'] = float(np.sum(p['mean'][None, :] * s2, axis=1).max())
+
+        return d
+
+    def _compute_tier_diagnostics(self, key, F, log_p, log_dens_grid, cell_area, tier2, maps) -> dict[str, float]:
+        """
+        Spec Sections 5.4-5.7: Tier 0 bound and Tier 1 index (log-density arms), the
+        Tier 2 sample-based diagnostic, the fraction of missing information, the
+        variance-seeking index with its identity check, and the island threshold
+        check. Pointwise maps are written into `maps` (saved for illustrative reps).
+        """
+        x = np.asarray(self.grid.flat_grid).ravel()
+        p = {nm: np.exp(np.asarray(log_p[nm])) for nm in DIST_NAMES}
+        logp = {nm: np.asarray(log_p[nm]) for nm in DIST_NAMES}
+        F_np = np.asarray(F)
+        P = diag.normalize_trajectories(F_np)
+        d: dict[str, float] = {}
+        is_logdens = self.surrogate_tag in ('loglik', 'clip')
+
+        exact_log_ratio = logp['eup'] - np.maximum(logp['ep'], diag.LOG_FLOOR)   # log(pi^eup / pi^ep)
+        maps['exact_log_ratio_eup_ep'] = exact_log_ratio
+        maps['exact_log_ratio_ep_mean'] = logp['ep'] - logp['mean']
+        maps['exact_log_ratio_eup_mean'] = logp['eup'] - logp['mean']
+
+        # 5.4 Tier 0 / Tier 1 from the (unclipped) GP variance and covariance on the grid
+        if is_logdens:
+            s2 = np.asarray(self.surrogate_pred.variance).ravel()
+            C = np.asarray(self.surrogate_pred.cov)
+            d['tier0_B0'] = diag.tier0_bound_logdens(p['mean'], s2)
+            t1 = diag.tier1_index_logdens(p['mean'], C)
+            d['tier1_V'] = t1['V']
+            d['tier1_D1'] = t1['D1']
+            d['jensen_gap_hat2'] = diag.kl_grid_log(logp['mean'], logp['eup']) + 0.5 * t1['V']
+            d['half_max_s2'] = 0.5 * float(s2.max())
+            maps['discrepancy_map'] = t1['discrepancy_map']
+            maps.update(diag.leverage_maps_logdens(s2, t1['cbar']))
+        else:
+            for k in ('tier0_B0', 'tier1_V', 'tier1_D1', 'jensen_gap_hat2', 'half_max_s2'):
+                d[k] = np.nan
+
+        # 5.5 Tier 2: M plug-in cells, K joint emulator draws at those cells
+        key_cells, key_draws = jr.split(key)
+        M, K = int(tier2['M']), int(tier2['K'])
+        idx = np.asarray(jr.choice(key_cells, a=self.grid.n_points, shape=(M,), p=jnp.asarray(p['mean']), replace=True))
+        x_cells = self.grid.flat_grid[idx]
+        F_cells = np.asarray(sample_log_density_trajectories(key_draws, self.posterior_surrogate, x_cells, K))
+        Delta = F_cells - np.asarray(log_dens_grid['mean'])[idx][None, :]
+        t2 = diag.tier2_from_deltas(Delta, exact_log_ratio=exact_log_ratio[idx])
+        for k in ('jensen_gap_hat', 'var_log_evidence_hat', 'tilt_ess_frac_hat', 'kl_ep_eup_hat',
+                  'ess_frac_median', 'log_rho_rmse', 'exact_log_rho_rms'):
+            d[f'tier2_{k}'] = t2[k]
+        maps['tier2_cells'] = idx
+        for k in ('log_w_hat', 'log_u_hat', 'log_rho_hat'):
+            maps[f'tier2_{k}'] = t2[k]
+
+        # 5.6 leverage: fraction of missing information for theta and for 1_A (A = exact 90% HPD)
+        fmi_theta = diag.fraction_missing_information(P, x)
+        d['gamma_theta'] = fmi_theta['gamma']
+        d['sd_between_theta'] = fmi_theta['sd_between']
+        hpd_exact = np.asarray(get_grid_coverage_mask(log_p['exact'], probs=jnp.array([0.9])))[0, 0]
+        fmi_A = diag.fraction_missing_information(P, hpd_exact.astype(float))
+        d['gamma_hpd90'] = fmi_A['gamma']
+        d['sd_between_hpd90'] = fmi_A['sd_between']
+        maps['hpd90_exact_mask'] = hpd_exact
+
+        # variance-seeking index: g = log(unnormalized eup) - log(unnormalized mean), = s2/2 for arm A
+        g = np.asarray(log_dens_grid['eup']) - np.asarray(log_dens_grid['mean'])
+        vs = diag.variance_seeking_index(p['eup'], p['mean'], g)
+        d['var_seeking_index'] = vs['index']
+        d['sym_kl_eup_mean'] = vs['sym_kl']
+        d['leverage_identity_err'] = vs['identity_err']
+
+        # 5.7 island threshold check and EP mass budget on the collapse region
+        island, island_mask = diag.island_indicator(p['eup'], p['mean'], frac=0.5)
+        maps['island_mask'] = island_mask
+        s2_all = np.atleast_2d(np.asarray(self.surrogate_pred.variance))     # (q, M)
+        j_mode = int(np.argmax(p['eup']))
+        d['eup_mode_sd'] = float(np.sqrt(s2_all[:, j_mode].max()))
+        d['island_threshold_sd'] = diag.island_threshold_sd(island)
+        d['above_island_threshold'] = float(d['eup_mode_sd'] > d['island_threshold_sd'])
+        d['ep_mass_island'] = float(p['ep'][island_mask].sum())
+        d['eup_mass_island'] = float(p['eup'][island_mask].sum())
+        d['exact_mass_island'] = float(p['exact'][island_mask].sum())
 
         return d
 

@@ -9,6 +9,9 @@ Usage:
     # one setup, a range of replicates (local runs / targeted reruns)
     python runner.py --arm loglik --n-design 6 --reps 0 30
 
+    # illustrative replicates (extra maps.npz / trajectories.npz for figures F1, F6, F7)
+    python runner.py --arm loglik --n-design 12 --reps 0 3 --illustrative
+
     # cluster array job: task id selects (setup, chunk of replicates)
     python runner.py --task-id 17 --rep-chunk-size 50
 
@@ -65,7 +68,9 @@ base_run_kwargs: dict[str, Any] = {
     'hit_prob': 0.9,
     'island_frac': 0.5,
     'collapse_threshold': 1e-2,
-    'n_save_traj': 0,
+    'tier2': {'M': 400, 'K': 3000},
+    'illustrative': False,   # save maps / variance-dial curves / 200 trajectories
+    'n_save_traj': 200,
 }
 
 
@@ -139,18 +144,18 @@ def _build_setup_kwargs(surrogate_tag, n_design, jitter=None):
     return setup_kwargs
 
 
-def _build_run_kwargs(n_save_traj=None):
+def _build_run_kwargs(illustrative=None):
     run_kwargs = dict(base_run_kwargs)
-    if n_save_traj is not None:
-        run_kwargs['n_save_traj'] = n_save_traj
+    if illustrative is not None:
+        run_kwargs['illustrative'] = illustrative
     return run_kwargs
 
 
 def run_setup(experiment_name, surrogate_tag, n_design, rep_idx,
-              jitter=None, n_save_traj=None, overwrite=False, write_to_log_file=True):
+              jitter=None, illustrative=None, overwrite=False, write_to_log_file=True):
     """Run the replicates `rep_idx` of one (arm, n_design) setup."""
     setup_kwargs = _build_setup_kwargs(surrogate_tag, n_design, jitter)
-    run_kwargs = _build_run_kwargs(n_save_traj)
+    run_kwargs = _build_run_kwargs(illustrative)
 
     print(
         f'[run] experiment={experiment_name}, num_reps={num_reps}, '
@@ -195,12 +200,13 @@ def main():
                         help='manual mode: replicate index range [START, STOP); default all')
     parser.add_argument('--jitter', type=float, default=None,
                         help='extra jitter on predictive covariances (default from base settings)')
-    parser.add_argument('--n-save-traj', type=int, default=None,
-                        help='number of trajectories to save per replicate (illustrative reps)')
+    parser.add_argument('--illustrative', action='store_true',
+                        help='also save maps.npz (discrepancy/leverage maps, Tier 2 pointwise '
+                             'estimates, variance-dial curves) and 200 trajectories per replicate')
     parser.add_argument('--overwrite', action='store_true')
     args = parser.parse_args()
 
-    common = dict(jitter=args.jitter, n_save_traj=args.n_save_traj, overwrite=args.overwrite)
+    common = dict(jitter=args.jitter, illustrative=args.illustrative, overwrite=args.overwrite)
 
     if args.task_id is not None:
         run_task(args.experiment_name, args.task_id, args.rep_chunk_size, **common)

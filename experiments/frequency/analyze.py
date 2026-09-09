@@ -147,6 +147,49 @@ def format_prototype_table(summary: pd.DataFrame, tag: str) -> str:
     return '\n'.join(lines)
 
 
+def format_diagnostics_table(summary: pd.DataFrame, tag: str) -> str:
+    """Medians of the Phase 2 diagnostics (spec Sections 5.4-5.7) next to the exact values."""
+    s = summary[summary['tag'] == tag].sort_values('n_design')
+    if s.empty or 'tier0_B0_med' not in s.columns:
+        return f'(no Phase 2 diagnostics for arm {tag})'
+
+    def f(v, prec=3):
+        return 'nan' if pd.isna(v) else f'{v:.{prec}g}'
+
+    header = (f'{"N":>3} | {"KL(EP||EUP)":>11} | {"J":>8} | {"B_0":>8} | {"D_1":>8} | {"J_2":>8} | '
+              f'{"J_hat":>8} | {"KL_hat":>8} | {"ESS":>5} | {"gamma_th":>8} | {"var-seek":>8} | {"above thr | collapsed":>22}')
+    lines = [f'Arm {tag}: Phase 2 diagnostics (medians)', header, '-' * len(header)]
+    for _, r in s.iterrows():
+        lines.append(
+            f'{int(r["n_design"]):>3} | {f(r["kl_ep_eup_med"]):>11} | {f(r["jensen_gap_med"]):>8} | '
+            f'{f(r["tier0_B0_med"]):>8} | {f(r["tier1_D1_med"]):>8} | {f(r["jensen_gap_hat2_med"]):>8} | '
+            f'{f(r["tier2_jensen_gap_hat_med"]):>8} | {f(r["tier2_kl_ep_eup_hat_med"]):>8} | '
+            f'{r["tier2_ess_frac_median_med"]:>5.2f} | {f(r["gamma_theta_med"]):>8} | '
+            f'{f(r["var_seeking_index_med"]):>8} | {f(r.get("above_threshold_given_collapse", float("nan")), 2):>22}'
+        )
+    return '\n'.join(lines)
+
+
+def collapse_threshold_rates(replicates: pd.DataFrame) -> pd.DataFrame:
+    """
+    Per (tag, N): fraction of collapsed replicates whose EUP-mode predictive sd
+    exceeds the island threshold (P4 of the spec), and the EP mass budget check
+    (EP mass on the collapse region never above 1/2 when the plug-in mass is below 1/2).
+    """
+    rows = []
+    for (tag, n), g in replicates.groupby(['tag', 'n_design'], sort=True):
+        c = g[g['collapse'] > 0.5]
+        budget = g[g['island_indicator'] < 0.5]
+        rows.append({
+            'tag': tag, 'n_design': n,
+            'n_collapsed': len(c),
+            'above_threshold_given_collapse': c['above_island_threshold'].mean() if len(c) else np.nan,
+            'ep_mass_budget_violations': int((budget['ep_mass_island'] > 0.5 + 1e-9).sum()),
+            'n_budget_checked': len(budget),
+        })
+    return pd.DataFrame(rows)
+
+
 # -----------------------------------------------------------------------------
 # Main
 # -----------------------------------------------------------------------------
@@ -189,6 +232,17 @@ def main():
     for tag in sorted(set(t for t, _ in setups)):
         print()
         print(format_prototype_table(summary, tag))
+
+    if 'tier0_B0' in replicates.columns:
+        thr = collapse_threshold_rates(replicates)
+        summary = summary.merge(thr, on=['tag', 'n_design'], how='left')
+        summary.to_csv(output_dir / 'summary.csv', index=False)
+        print('\n--- Phase 2 diagnostics ---')
+        for tag in sorted(set(t for t, _ in setups)):
+            print()
+            print(format_diagnostics_table(summary, tag))
+        print('\nEP mass budget (EP mass on the collapse region > 1/2 while plug-in mass < 1/2):')
+        print(thr.to_string(index=False))
 
 
 if __name__ == '__main__':

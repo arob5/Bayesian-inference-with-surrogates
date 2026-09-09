@@ -2,8 +2,10 @@
 Minimal viable test for the frequency-estimation experiment pipeline.
 
 Runs one replicate of each surrogate arm ('loglik', 'clip', 'fwd') at reduced
-scale (N = 4, grid 101, 200 trajectories) to verify the experiment code works
-end to end and that the arms are paired (same theta0, data and design).
+scale (N = 4, grid 101, 200 trajectories, Tier 2 with M = 50, K = 200) to verify
+the experiment code works end to end and that the arms are paired (same theta0,
+data and design). The identities behind the diagnostics are tested separately in
+tests/test_eup_diagnostics.py.
 This does NOT run the full paper experiment — see experiments/frequency/runner.py.
 """
 from jax import config
@@ -78,14 +80,15 @@ def test_frequency_experiment_one_rep_each_arm():
                                     subdir_name_fn=subdir_name_fn)
             results, failed_reps, skipped_reps = experiment(
                 setup_kwargs={'n_grid': N_GRID, 'n_design': 4, 'surrogate_tag': tag},
-                run_kwargs={'n_traj': 200},
+                run_kwargs={'n_traj': 200, 'tier2': {'M': 50, 'K': 200}, 'illustrative': True},
             )
             assert len(failed_reps) == 0, f'Replicate failed for arm {tag}: {results}'
             assert results[0] is None
 
             rep_dir = out_dir / f'{tag}_N4' / 'rep0'
             for fname in ('grid_densities.npz', 'coverage.npz', 'diagnostics.npz',
-                          'rep_summary.npz', 'setup_info.npz', 'grid_info.npz'):
+                          'rep_summary.npz', 'setup_info.npz', 'grid_info.npz',
+                          'maps.npz', 'trajectories.npz'):
                 assert (rep_dir / fname).exists(), f'{fname} not saved for arm {tag}'
 
             # densities on the grid: all finite except possibly -inf, EP normalized
@@ -104,8 +107,35 @@ def test_frequency_experiment_one_rep_each_arm():
 
             d = {k: float(v) for k, v in jnp.load(rep_dir / 'diagnostics.npz').items()}
             diags[tag] = d
+            logdens_only = {'tier0_B0', 'tier1_V', 'tier1_D1', 'jensen_gap_hat2', 'half_max_s2'}
             for k, v in d.items():
-                assert np.isfinite(v), f'diagnostic {k} is not finite for arm {tag}'
+                if tag == 'fwd' and k in logdens_only:
+                    assert np.isnan(v), f'{k} should be NaN for the forward-model arm'
+                else:
+                    assert np.isfinite(v), f'diagnostic {k} is not finite for arm {tag}'
+            # Phase 2 quantities present and in range
+            for k in ('tier2_jensen_gap_hat', 'tier2_kl_ep_eup_hat', 'tier2_ess_frac_median',
+                      'gamma_theta', 'gamma_hpd90', 'var_seeking_index', 'sym_kl_eup_mean',
+                      'leverage_identity_err', 'eup_mode_sd', 'island_threshold_sd',
+                      'ep_mass_island', 'eup_mass_island'):
+                assert k in d, f'missing diagnostic {k}'
+            assert 0.0 <= d['gamma_theta'] <= 1.0 and 0.0 <= d['gamma_hpd90'] <= 1.0
+            assert 0.0 < d['tier2_ess_frac_median'] <= 1.0
+            assert abs(d['leverage_identity_err']) < 1e-8, 'Proposition 3.1 identity violated'
+            assert d['eup_mass_island'] >= 0.5 - 1e-9
+            if tag != 'fwd':
+                assert d['kl_ep_eup'] <= d['jensen_gap'] + 3 * d['jensen_gap_se'] + 0.05
+                assert d['jensen_gap'] <= d['tier0_B0'] + 3 * d['jensen_gap_se'] + 1e-6
+                assert d['tier0_B0'] <= d['half_max_s2'] + 1e-9
+
+            maps = dict(jnp.load(rep_dir / 'maps.npz'))
+            assert maps['tier2_cells'].shape == (50,) and maps['tier2_log_rho_hat'].shape == (50,)
+            assert maps['island_mask'].shape == (N_GRID,)
+            if tag == 'loglik':
+                assert maps['discrepancy_map'].shape == (N_GRID,)
+                assert maps['dial_t'].shape[0] == maps['dial_kl_mean_ep'].shape[0]
+                assert maps['dial_kl_mean_ep'][0] < 1e-10   # t = 0 is the plug-in mean
+            assert jnp.load(rep_dir / 'trajectories.npz')['F'].shape == (200, N_GRID)
             for nm in ('exact', 'mean', 'eup', 'ep'):
                 assert d[f'hit_{nm}'] in (0.0, 1.0)
                 assert d[f'hpd_width_{nm}'] > 0
