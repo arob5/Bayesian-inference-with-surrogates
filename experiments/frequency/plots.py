@@ -87,18 +87,14 @@ def load_rep(rep_dir):
 
 def add_design_marks(ax, x_design, y_design=None, color='#888888'):
     """
-    Mark the design locations. With `y_design` the design points are drawn as
-    dots at their observed values (on the curve the GP interpolates); without
-    it a rug of short ticks is drawn along the bottom axis.
+    Mark the design locations with a rug of short ticks along the bottom axis.
+    `y_design` is accepted for interface stability but ignored: the same
+    indicator is used in every panel so that the design is read consistently.
     """
     x_design = np.asarray(x_design).ravel()
-    if y_design is not None:
-        ax.plot(x_design, np.asarray(y_design).ravel(), linestyle='none', marker='o',
-                markersize=6, color=color, markeredgecolor='white', markeredgewidth=0.8, zorder=5)
-    else:
-        ax.plot(x_design, np.zeros_like(x_design), linestyle='none', marker='|',
-                markersize=10, markeredgewidth=1.5, color=color,
-                transform=ax.get_xaxis_transform(), clip_on=False, zorder=5)
+    ax.plot(x_design, np.zeros_like(x_design), linestyle='none', marker='|',
+            markersize=10, markeredgewidth=1.5, color=color,
+            transform=ax.get_xaxis_transform(), clip_on=False, zorder=5)
 
 
 # -----------------------------------------------------------------------------
