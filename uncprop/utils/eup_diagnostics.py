@@ -192,3 +192,193 @@ def count_modes(p: np.ndarray, rel_height: float = 0.05) -> int:
     left, mid, right = padded[:-2], padded[1:-1], padded[2:]
     is_max = (mid > left) & (mid >= right)
     return int(np.sum(is_max & (mid > rel_height * np.max(p))))
+
+
+# -----------------------------------------------------------------------------
+# Tier 0 / Tier 1 diagnostics for GP log-density emulators
+#   (plug-in posterior and emulator covariance only; no trajectories)
+# -----------------------------------------------------------------------------
+
+def tier0_bound_logdens(p_mean: np.ndarray, s2: np.ndarray) -> float:
+    """
+    Tier 0 plug-in bound B_0 = log E_{pi^mean}[exp(s_star^2 / 2)] on the Jensen gap
+    J (and hence on KL(EP || EUP)) for a GP log-density emulator, evaluated in
+    log space from the plug-in cell masses `p_mean` and emulator variance `s2`.
+    """
+    p_mean = np.asarray(p_mean, dtype=float).ravel()
+    s2 = np.asarray(s2, dtype=float).ravel()
+    mask = p_mean > 0
+    return float(logsumexp(np.log(p_mean[mask]) + 0.5 * s2[mask]))
+
+
+def tier1_index_logdens(p_mean: np.ndarray, C: np.ndarray) -> dict:
+    """
+    Tier 1 first-order quantities for a GP log-density emulator with covariance
+    matrix `C` (M x M) on the grid and plug-in masses `p_mean`:
+      cbar_j = sum_k C_jk p_mean_k           (posterior-averaged covariance)
+      V      = sum_j p_mean_j cbar_j          (variance of the plug-in-averaged emulator)
+      D1     = 0.5 * sum_j p_mean_j (cbar_j - V)^2   (first-order KL(EP || EUP))
+      discrepancy_map_j = cbar_j - V          (first-order log(pi^eup / pi^ep))
+    Returns a dict with these entries ('cbar', 'V', 'D1', 'discrepancy_map').
+    """
+    p_mean = np.asarray(p_mean, dtype=float).ravel()
+    C = np.asarray(C, dtype=float)
+    cbar = C @ p_mean
+    V = float(np.dot(p_mean, cbar))
+    D1 = 0.5 * float(np.dot(p_mean, (cbar - V) ** 2))
+    return {'cbar': cbar, 'V': V, 'D1': D1, 'discrepancy_map': cbar - V}
+
+
+def leverage_maps_logdens(s2: np.ndarray, cbar: np.ndarray) -> dict:
+    """
+    First-order leverage maps of Theorem 1.1 (follow-up log) for a GP
+    log-density emulator, up to additive constants:
+      EUP: log(pi^eup / pi^mean) ~ s2 / 2
+      EP : log(pi^ep  / pi^mean) ~ (s2 - 2 cbar) / 2
+    """
+    s2 = np.asarray(s2, dtype=float).ravel()
+    cbar = np.asarray(cbar, dtype=float).ravel()
+    return {'leverage_map_eup': 0.5 * s2, 'leverage_map_ep': 0.5 * (s2 - 2.0 * cbar)}
+
+
+# -----------------------------------------------------------------------------
+# Tier 2: sample-based trajectory diagnostic (Algorithm 2.3 of the follow-up log)
+# -----------------------------------------------------------------------------
+
+def tier2_from_deltas(Delta: np.ndarray,
+                      exact_log_ratio: np.ndarray | None = None) -> dict:
+    """
+    Sample-based trajectory diagnostic from the matrix
+        Delta[k, i] = log pi_tilde(theta_i | f^(k)) - log pi_tilde(theta_i | mu_star),
+    where theta_1..M are plug-in posterior samples and f^(1..K) joint emulator
+    draws at those points. All averages are importance-sampling estimates
+    relative to the plug-in posterior (Proposition 2.2). Computed in log space.
+
+    Returns a dict with:
+      jensen_gap_hat, var_log_evidence_hat, tilt_ess_frac_hat   (from z_hat_k)
+      kl_ep_eup_hat            -(1/M) sum_i w_hat_i log rho_hat_i
+      ess_frac_median          median_k ESS_k / M  (reliability indicator)
+      log_w_hat, log_u_hat, log_rho_hat   (M,) estimated log ratios
+                               pi^ep/pi^mean, pi^eup/pi^mean, pi^eup/pi^ep at the samples
+      log_z_hat                (K,) log evidence ratios Z(f^(k)) / Z(mu_star)
+      log_rho_rmse             RMS error of log_rho_hat against `exact_log_ratio`
+                               (if given, the exact log(pi^eup / pi^ep) at the samples)
+    """
+    Delta = np.asarray(Delta, dtype=float)
+    K, M = Delta.shape
+
+    # log z_hat_k = log mean_i exp(Delta_ki); ESS_k = (sum_i e^D)^2 / sum_i e^{2D}
+    log_z = logsumexp(Delta, axis=1) - np.log(M)                      # (K,)
+    log_ess = 2.0 * logsumexp(Delta, axis=1) - logsumexp(2.0 * Delta, axis=1)
+    ess_frac = np.exp(log_ess) / M
+
+    ev = evidence_summaries(log_z)
+
+    # pointwise ratios at the samples
+    log_w = logsumexp(Delta - log_z[:, None], axis=0) - np.log(K)     # EP / mean
+    log_mean_z = logsumexp(log_z) - np.log(K)
+    log_u = logsumexp(Delta, axis=0) - np.log(K) - log_mean_z         # EUP / mean
+    log_rho = log_u - log_w                                           # EUP / EP
+    kl_hat = -float(np.mean(np.exp(log_w) * log_rho))
+
+    out = {
+        'jensen_gap_hat': ev['jensen_gap'],
+        'var_log_evidence_hat': ev['var_log_evidence'],
+        'tilt_ess_frac_hat': ev['tilt_ess_frac'],
+        'kl_ep_eup_hat': kl_hat,
+        'ess_frac_median': float(np.median(ess_frac)),
+        'log_w_hat': log_w,
+        'log_u_hat': log_u,
+        'log_rho_hat': log_rho,
+        'log_z_hat': log_z,
+    }
+    if exact_log_ratio is not None:
+        err = log_rho - np.asarray(exact_log_ratio, dtype=float).ravel()
+        out['log_rho_rmse'] = float(np.sqrt(np.mean(err**2)))
+        out['exact_log_rho_rms'] = float(np.sqrt(np.mean(np.asarray(exact_log_ratio, dtype=float) ** 2)))
+    return out
+
+
+# -----------------------------------------------------------------------------
+# Leverage: fraction of missing information, variance-seeking index
+# -----------------------------------------------------------------------------
+
+def fraction_missing_information(P: np.ndarray, h: np.ndarray) -> dict:
+    """
+    Rubin-type variance decomposition of Proposition 3.2 for the functional h
+    over the population of normalized trajectory masses P (S x M):
+        Var_ep[h] = mean_s Var_{pi_s}[h] + Var_s[E_{pi_s} h]
+    with gamma_h = between / total. Returns a dict with 'gamma', 'between',
+    'within', 'total' and 'sd_between' (= sd_s[E_{pi_s} h], the second-order
+    uncertainty of the reported expectation).
+    """
+    P = np.asarray(P, dtype=float)
+    h = np.asarray(h, dtype=float).ravel()
+    m = P @ h                                    # (S,) per-trajectory means
+    v = P @ h**2 - m**2                          # (S,) per-trajectory variances
+    within = float(np.mean(v))
+    between = float(np.var(m))                   # population variance over trajectories
+    total = within + between
+    gamma = between / total if total > 0 else 0.0
+    return {'gamma': float(gamma), 'between': between, 'within': within,
+            'total': total, 'sd_between': float(np.sqrt(between))}
+
+
+def variance_seeking_index(p_eup: np.ndarray, p_mean: np.ndarray, g: np.ndarray) -> dict:
+    """
+    EUP displacement of Proposition 3.1: with pi^eup ∝ pi^mean e^g,
+        KL(eup || mean) + KL(mean || eup) = E_eup[g] - E_mean[g].
+    For a GP log-density emulator g = s_star^2 / 2 and the right-hand side is half
+    the increase in mean predictive variance ("variance-seeking index"). Returns
+    both sides and their difference (an exact identity; the difference checks
+    the numerics).
+    """
+    p_eup = np.asarray(p_eup, dtype=float).ravel()
+    p_mean = np.asarray(p_mean, dtype=float).ravel()
+    g = np.asarray(g, dtype=float).ravel()
+    index = float(np.dot(p_eup, g) - np.dot(p_mean, g))
+    sym_kl = kl_grid(p_eup, p_mean) + kl_grid(p_mean, p_eup)
+    return {'index': index, 'sym_kl': float(sym_kl), 'identity_err': float(index - sym_kl)}
+
+
+# -----------------------------------------------------------------------------
+# Island threshold (Proposition 5.1 of the deep dive) and variance dial
+# -----------------------------------------------------------------------------
+
+def island_threshold_sd(p: float) -> float:
+    """
+    Predictive standard deviation above which a region of plug-in mass p < 1/2
+    becomes the EUP majority: s* = sqrt(2 log((1 - p) / p)). Returns 0 if p >= 1/2.
+    """
+    p = float(np.clip(p, 1e-300, 1.0))
+    return float(np.sqrt(2.0 * np.log((1.0 - p) / p))) if p < 0.5 else 0.0
+
+
+def variance_dial(F: np.ndarray, mu: np.ndarray, p_mean: np.ndarray, theta: np.ndarray,
+                  region_mask: np.ndarray, t_grid: np.ndarray, cell_area: float) -> dict:
+    """
+    Variance-dial curves (follow-up log, Section 3.4) for a GP log-density
+    emulator: rescale the trajectories F (S x M) about the emulator mean `mu` by
+    sqrt(t) and recompute, for each t, KL(pi^mean || pi^ep_t), the fraction of
+    missing information gamma_theta(t), the EP mass of `region_mask`, and the
+    Jensen gap J_t (Monte Carlo, from the rescaled trajectories).
+    """
+    F = np.asarray(F, dtype=float)
+    mu = np.asarray(mu, dtype=float).ravel()
+    p_mean = np.asarray(p_mean, dtype=float).ravel()
+    theta = np.asarray(theta, dtype=float).ravel()
+    region_mask = np.asarray(region_mask, dtype=bool).ravel()
+    t_grid = np.asarray(t_grid, dtype=float).ravel()
+
+    kl_mean_ep, gamma, ep_mass, jgap = [], [], [], []
+    for t in t_grid:
+        Ft = mu[None, :] + np.sqrt(t) * (F - mu[None, :])
+        Pt = normalize_trajectories(Ft)
+        p_ep_t = Pt.mean(axis=0)
+        kl_mean_ep.append(kl_grid(p_mean, p_ep_t))
+        gamma.append(fraction_missing_information(Pt, theta)['gamma'])
+        ep_mass.append(float(p_ep_t[region_mask].sum()))
+        jgap.append(evidence_summaries(log_evidence_from_trajectories(Ft, cell_area))['jensen_gap'])
+
+    return {'t': t_grid, 'kl_mean_ep': np.array(kl_mean_ep), 'gamma_theta': np.array(gamma),
+            'ep_mass_region': np.array(ep_mass), 'jensen_gap_mc': np.array(jgap)}
