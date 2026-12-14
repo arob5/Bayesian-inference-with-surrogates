@@ -123,7 +123,7 @@ class FrequencyReplicate(Replicate):
         self.posterior_surrogate = posterior_surrogate
         self.fit_info = fit_info
         self.grid = grid
-        self.surrogate_pred = posterior_surrogate.surrogate(grid.flat_grid)
+        self.surrogate_pred = posterior_surrogate.surrogate.predict(grid.flat_grid, include_nugget=True)
 
     @property
     def design(self):
@@ -170,11 +170,11 @@ class FrequencyReplicate(Replicate):
         surr = self.posterior_surrogate
 
         # --- grid densities ---
-        F = sample_log_density_trajectories(key_ep, surr, x, n_traj)   # (S, M)
+        F = sample_log_density_trajectories(key_ep, surr, x, n_traj, include_nugget=True)   # (S, M)
         log_dens_grid = {
             'exact': self.posterior.log_density(x).ravel(),
-            'mean': surr.expected_surrogate_approx().log_density(x).ravel(),
-            'eup': surr.expected_density_approx().log_density(x).ravel(),
+            'mean': surr.expected_surrogate_approx(include_nugget=True).log_density(x).ravel(),
+            'eup': surr.expected_density_approx(include_nugget=True).log_density(x).ravel(),
             'ep': estimate_ep_grid(F, cell_area=cell_area).ravel(),
         }
         density_comparison = DensityComparisonGrid(grid=self.grid, log_dens_grid=log_dens_grid)
@@ -313,7 +313,7 @@ class FrequencyReplicate(Replicate):
         # 5.4 Tier 0 / Tier 1 from the (unclipped) GP variance and covariance on the grid
         if is_logdens:
             s2 = np.asarray(self.surrogate_pred.variance).ravel()
-            C = np.asarray(self.surrogate_pred.cov)
+            C = np.asarray(self.surrogate_pred.cov)[0]                    # (M, M), single output
             d['tier0_B0'] = diag.tier0_bound_logdens(p['mean'], s2)
             t1 = diag.tier1_index_logdens(p['mean'], C)
             d['tier1_V'] = t1['V']
@@ -331,7 +331,8 @@ class FrequencyReplicate(Replicate):
         M, K = int(tier2['M']), int(tier2['K'])
         idx = np.asarray(jr.choice(key_cells, a=self.grid.n_points, shape=(M,), p=jnp.asarray(p['mean']), replace=True))
         x_cells = self.grid.flat_grid[idx]
-        F_cells = np.asarray(sample_log_density_trajectories(key_draws, self.posterior_surrogate, x_cells, K))
+        F_cells = np.asarray(sample_log_density_trajectories(key_draws, self.posterior_surrogate, x_cells, K,
+                                                             include_nugget=True))
         Delta = F_cells - np.asarray(log_dens_grid['mean'])[idx][None, :]
         t2 = diag.tier2_from_deltas(Delta, exact_log_ratio=exact_log_ratio[idx])
         for k in ('jensen_gap_hat', 'var_log_evidence_hat', 'tilt_ess_frac_hat', 'kl_ep_eup_hat',

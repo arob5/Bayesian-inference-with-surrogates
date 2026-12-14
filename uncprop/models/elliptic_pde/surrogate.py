@@ -138,8 +138,7 @@ class PDEFwdModelGaussianSurrogate(FwdModelGaussianSurrogate):
 
         # finite-dimensional basis and distribution over basis coefficients for sampling
         # approximate trajectories
-        self.basis_fn = _build_batch_basis_funcs(key=key_rff, 
-                                                 surrogate=self.surrogate,
+        self.basis_fn = _build_batch_basis_funcs(key=key_rff,
                                                  batchgp=self.batchgp,
                                                  num_rff=self.num_rff)
         self.basis_coef_dist = _build_batch_basis_noise_dist(surrogate=self.surrogate,
@@ -220,14 +219,13 @@ def sample_approx_trajectory(basis_fn: Callable,
     likelihood_noise = noise_realization[:, :, dim_rff_basis:] # (t, q, n)
 
     # basis functions evaluated at design points
-    Phi_X, _ = basis_fn(X)                         # (q, n, b_rff)
+    Phi_X = basis_fn(X)                            # (q, n, b_rff)
     Phi_X_w = Phi_X[None] @ rff_weight[..., None]  # (t, q, n, 1)
     Phi_X_w = Phi_X_w.squeeze(-1)                  # (t, q, n)
 
-    # canonical weights
-    Y_term = Y[None] + likelihood_noise - Phi_X_w              # (t, q, n)
-    canonical_weights = surrogate.P[None] @ Y_term[..., None]  # (t, q, n, 1)
-    canonical_weights = canonical_weights.squeeze(-1)          # (t, q, n)
+    # canonical weights (k(X, X) + nugget I)^{-1} (Y - m(X) + eps - Phi_X w)
+    Y_term = Y[None] + likelihood_noise - Phi_X_w                # (t, q, n)
+    canonical_weights = surrogate.representer_weights(Y_term)    # (t, q, n)
 
     def trajectory(x: Array) -> Array:
         """
@@ -238,7 +236,7 @@ def sample_approx_trajectory(basis_fn: Callable,
             of the batch of q independent GPs evaluated at the m 
             input points.
         """
-        Phi_x, _ = basis_fn(x) # (q, m, b_rff)
+        Phi_x = basis_fn(x)    # (q, m, b_rff)
         mx = meanf(x).T        # (q, m)
 
         Phi_x_w = Phi_x[None] @ rff_weight[..., None] # (t, q, m, 1)
@@ -257,18 +255,15 @@ def sample_approx_trajectory(basis_fn: Callable,
 
 
 def _build_batch_basis_funcs(key: PRNGKey,
-                             surrogate: GPJaxSurrogate,
                              batchgp: BatchIndependentGP,
                              num_rff: int):
-    """ Evaluate pathwise sampling basis functions at test inputs
+    """ Build the random Fourier feature basis used in pathwise sampling
 
-    This is partially a generalization of the gpjax function _build_fourier_features_fn 
-    to accept a BatchIndependentGP. However, it also returns the "canonical features"
-    to the RFF, as used in the Matheron/pathwise sampling approach. 
+    A generalization of the gpjax function _build_fourier_features_fn
+    to accept a BatchIndependentGP: one RFF basis per output.
 
-    This is intended to be called one prior to running an inference algorithm. It should
-    not be jitted. Note that `surrogate` and `batchgp` should be in direct correspondence -
-    ideally this function would not require both arguments.
+    This is intended to be called once prior to running an inference algorithm. It should
+    not be jitted.
     """
     dim_out = batchgp.dim_out
     keys = jr.split(key, dim_out)
@@ -279,15 +274,12 @@ def _build_batch_basis_funcs(key: PRNGKey,
         for post, k, in zip(posteriors, keys)
     ]
 
-    def basis_fn(test_inputs: Array) -> tuple[Array, Array]:
-        """ Evaluates basis functions at test_inputs
-        Returns (dim_out, m, n_basis_rff), (dim_out, m, n) where m is number of 
-        test points. Note that the number of RFF basis functions is two times num_rff.
+    def basis_fn(test_inputs: Array) -> Array:
+        """ Evaluates the RFF basis functions at test_inputs.
+        Returns (dim_out, m, n_basis_rff) where m is number of test points.
+        Note that the number of RFF basis functions is two times num_rff.
         """
-        Phi_rff = jnp.stack([fn(test_inputs) for fn in single_output_rff_funcs])
-        Phi_canonical, _ = surrogate._compute_kxX_P(test_inputs, surrogate.P, surrogate.design)
-
-        return Phi_rff, Phi_canonical
+        return jnp.stack([fn(test_inputs) for fn in single_output_rff_funcs])
 
     return basis_fn
 
@@ -320,11 +312,12 @@ def _build_batch_basis_noise_dist(surrogate: GPJaxSurrogate,
     I_rff = jnp.eye(dim_rff_basis)
     rff_weight_cov = jnp.broadcast_to(I_rff, (dim_batch, dim_rff_basis, dim_rff_basis))
 
-    # noise in canonical portion: eps ~ N(0, sig2 * I)
+    # noise in canonical portion: eps ~ N(0, nugget * I), the same variance as in
+    # the solve against k(X, X) + nugget I (exact pathwise conditioning)
     I_can = jnp.eye(dim_canonical_basis)[None, :, :]
     I_can = jnp.broadcast_to(I_can, (dim_batch, dim_canonical_basis, dim_canonical_basis))
-    sig2 = jnp.broadcast_to(surrogate.sig2_obs, (dim_batch,))
-    eps_cov = sig2[:, None, None] * I_can
+    nugget = jnp.broadcast_to(surrogate.nugget, (dim_batch,))
+    eps_cov = nugget[:, None, None] * I_can
 
     # combined distribution has dimension dim_rff_basis + dim_canonical_basis
     combined_dim = dim_rff_basis + dim_canonical_basis

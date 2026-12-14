@@ -145,19 +145,25 @@ class VSEMPosteriorSurrogate(SurrogateDistribution):
         return self.posterior_surrogate.log_density_from_samples(
             pred_samples, input)
 
-    def expected_surrogate_approx(self) -> DistributionFromDensity:
-        return self.posterior_surrogate.expected_surrogate_approx()
-    
-    def expected_log_density_approx(self) -> DistributionFromDensity:
-        return self.posterior_surrogate.expected_surrogate_approx()
-    
-    def expected_density_approx(self) -> Distribution:
-        return self.posterior_surrogate.expected_density_approx()
+    def sample_surrogate_pred(self, key: PRNGKey, input: ArrayLike, n: int = 1, *,
+                              include_nugget: bool) -> Array:
+        return self.posterior_surrogate.sample_surrogate_pred(
+            key, input, n, include_nugget=include_nugget)
+
+    def expected_surrogate_approx(self, *, include_nugget: bool) -> DistributionFromDensity:
+        return self.posterior_surrogate.expected_surrogate_approx(include_nugget=include_nugget)
+
+    def expected_log_density_approx(self, *, include_nugget: bool) -> DistributionFromDensity:
+        return self.posterior_surrogate.expected_surrogate_approx(include_nugget=include_nugget)
+
+    def expected_density_approx(self, *, include_nugget: bool) -> Distribution:
+        return self.posterior_surrogate.expected_density_approx(include_nugget=include_nugget)
     
     def expected_normalized_density_approx(self,
                                            key: PRNGKey,
                                            *,
                                            grid: Grid,
+                                           include_nugget: bool,
                                            n_mc: int = 10_000,
                                            **method_kwargs) -> DistributionFromDensity:
         """
@@ -165,7 +171,8 @@ class VSEMPosteriorSurrogate(SurrogateDistribution):
         posterior approximation as a Monte Carlo based estimate of the density
         over a 2d grid of points. The argument `grid` is required only to extract
         the cell area, which informs how the density is approximated. The args
-        `key`, `n_mc` control the Monte Carlo sampling.
+        `key`, `n_mc` control the Monte Carlo sampling. The sampled GP
+        trajectories include the GP nugget if `include_nugget`.
 
         This works for both Gaussian and clipped Gaussian predictors.       
         """
@@ -174,7 +181,8 @@ class VSEMPosteriorSurrogate(SurrogateDistribution):
         input_dim = self.surrogate.input_dim
 
         def log_dens(x: ArrayLike):
-            log_post_samp = self.posterior_surrogate.sample_surrogate_pred(key, input=x, n=n_mc) # (n_mc, n_x)
+            log_post_samp = self.posterior_surrogate.sample_surrogate_pred(
+                key, input=x, n=n_mc, include_nugget=include_nugget)  # (n_mc, n_x)
             return _estimate_ep_grid(log_post_samp, cell_area=cell_area)
 
         return DistributionFromDensity(log_dens=log_dens, dim=input_dim)

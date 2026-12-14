@@ -122,15 +122,18 @@ def fit_frequency_surrogate(posterior: Posterior,
 def sample_log_density_trajectories(key: PRNGKey,
                                     posterior_surrogate: SurrogateDistribution,
                                     x: ArrayLike,
-                                    n: int) -> Array:
+                                    n: int,
+                                    *,
+                                    include_nugget: bool) -> Array:
     """
     Draw n trajectories of the random unnormalized log-density at the points x,
     for any SurrogateDistribution implementing `sample_surrogate_pred` and
-    `log_density_from_samples` (all three surrogate types here).
+    `log_density_from_samples` (all three surrogate types here). The GP
+    trajectories include the GP nugget if `include_nugget`.
 
     Returns the (n, n_x) matrix F with F[s, j] = log pi_tilde(x_j; f^{(s)}).
     """
-    pred_samples = posterior_surrogate.sample_surrogate_pred(key, x, n=n)
+    pred_samples = posterior_surrogate.sample_surrogate_pred(key, x, n=n, include_nugget=include_nugget)
     return posterior_surrogate.log_density_from_samples(pred_samples, x)
 
 

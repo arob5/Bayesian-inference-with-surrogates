@@ -99,7 +99,7 @@ class VSEMReplicate(Replicate):
         self.design = self.posterior_surrogate.surrogate.design
         self.fit_info = fit_info
         self.grid = grid
-        self.surrogate_pred = self.posterior_surrogate.surrogate(grid.flat_grid)
+        self.surrogate_pred = self.posterior_surrogate.surrogate.predict(grid.flat_grid, include_nugget=True)
 
 
     def __call__(self,
@@ -124,9 +124,9 @@ class VSEMReplicate(Replicate):
         surr = self.posterior_surrogate
         dists = {
             'exact': self.posterior,
-            'mean': surr.expected_surrogate_approx(),
-            'eup': surr.expected_density_approx(),
-            'ep': surr.expected_normalized_density_approx(key_ep, grid=self.grid)
+            'mean': surr.expected_surrogate_approx(include_nugget=True),
+            'eup': surr.expected_density_approx(include_nugget=True),
+            'ep': surr.expected_normalized_density_approx(key_ep, grid=self.grid, include_nugget=True)
         }
         density_comparison = DensityComparisonGrid(grid=self.grid, distributions=dists)
 
