@@ -7,14 +7,13 @@ import jax.random as jr
 from gpjax import Dataset
 from gpjax.gps import Prior as GPPrior
 from numpyro.distributions import MultivariateNormal
-from jax.scipy.special import logsumexp
 
 from uncprop.custom_types import Array, ArrayLike, PRNGKey
 from uncprop.core.distribution import Distribution, DistributionFromDensity
 from uncprop.core.inverse_problem import Posterior
 from uncprop.utils.gpjax_models import construct_gp, train_gp_hyperpars
 from uncprop.utils.gpjax_multioutput import BatchedRBF
-from uncprop.utils.grid import normalize_density_over_grid, Grid
+from uncprop.utils.grid import Grid, estimate_ep_grid
 from uncprop.core.surrogate import (
     GPJaxSurrogate,
     SurrogateDistribution,
@@ -146,19 +145,25 @@ class VSEMPosteriorSurrogate(SurrogateDistribution):
         return self.posterior_surrogate.log_density_from_samples(
             pred_samples, input)
 
-    def expected_surrogate_approx(self) -> DistributionFromDensity:
-        return self.posterior_surrogate.expected_surrogate_approx()
-    
-    def expected_log_density_approx(self) -> DistributionFromDensity:
-        return self.posterior_surrogate.expected_surrogate_approx()
-    
-    def expected_density_approx(self) -> Distribution:
-        return self.posterior_surrogate.expected_density_approx()
+    def sample_surrogate_pred(self, key: PRNGKey, input: ArrayLike, n: int = 1, *,
+                              include_nugget: bool) -> Array:
+        return self.posterior_surrogate.sample_surrogate_pred(
+            key, input, n, include_nugget=include_nugget)
+
+    def expected_surrogate_approx(self, *, include_nugget: bool) -> DistributionFromDensity:
+        return self.posterior_surrogate.expected_surrogate_approx(include_nugget=include_nugget)
+
+    def expected_log_density_approx(self, *, include_nugget: bool) -> DistributionFromDensity:
+        return self.posterior_surrogate.expected_surrogate_approx(include_nugget=include_nugget)
+
+    def expected_density_approx(self, *, include_nugget: bool) -> Distribution:
+        return self.posterior_surrogate.expected_density_approx(include_nugget=include_nugget)
     
     def expected_normalized_density_approx(self,
                                            key: PRNGKey,
                                            *,
                                            grid: Grid,
+                                           include_nugget: bool,
                                            n_mc: int = 10_000,
                                            **method_kwargs) -> DistributionFromDensity:
         """
@@ -166,7 +171,8 @@ class VSEMPosteriorSurrogate(SurrogateDistribution):
         posterior approximation as a Monte Carlo based estimate of the density
         over a 2d grid of points. The argument `grid` is required only to extract
         the cell area, which informs how the density is approximated. The args
-        `key`, `n_mc` control the Monte Carlo sampling.
+        `key`, `n_mc` control the Monte Carlo sampling. The sampled GP
+        trajectories include the GP nugget if `include_nugget`.
 
         This works for both Gaussian and clipped Gaussian predictors.       
         """
@@ -175,30 +181,13 @@ class VSEMPosteriorSurrogate(SurrogateDistribution):
         input_dim = self.surrogate.input_dim
 
         def log_dens(x: ArrayLike):
-            log_post_samp = self.posterior_surrogate.sample_surrogate_pred(key, input=x, n=n_mc) # (n_mc, n_x)
+            log_post_samp = self.posterior_surrogate.sample_surrogate_pred(
+                key, input=x, n=n_mc, include_nugget=include_nugget)  # (n_mc, n_x)
             return _estimate_ep_grid(log_post_samp, cell_area=cell_area)
 
         return DistributionFromDensity(log_dens=log_dens, dim=input_dim)
 
 
-def _estimate_ep_grid(logpi_samples: Array, cell_area: float | None) -> Array:
-    """
-    Estimate E_f[ pi(u_j; f) / Z(f) ] at grid nodes using Monte Carlo samples of log-densities.
-
-    Args:
-        logpi_samples: ndarray of shape (S, M). Row s contains [ell_j(f^{(s)})]_{j=1..M},
-                       where ell_j = log pi(u_j; f^{(s)}).
-                       S = number of Monte Carlo samples, M = number of grid nodes.
-        cell_area: area of one grid cell, assumed constant across cells.
-
-    Returns:
-        ep: ndarray of shape (M,), log{ E_f[ pi(u_j;f)/Z(f) ] }.
-        Notice that this is the log of the Monte Carlo estimate.
-    """
-    logp, _ = normalize_density_over_grid(logpi_samples, cell_area=cell_area, return_log=True)
-    n_densities, _ = logp.shape
-
-    # log of normalized ep density 
-    log_ep = logsumexp(logp, axis=0) - jnp.log(n_densities) # (n_densities,)
-
-    return log_ep
+# Backwards-compatible alias: the shared implementation now lives in
+# uncprop.utils.grid.estimate_ep_grid.
+_estimate_ep_grid = estimate_ep_grid

@@ -265,3 +265,144 @@ def plot_gp_1d(x: Array,
                                  true_y=true_y,
                                  interval_alpha=interval_alpha,
                                  ax=ax)
+
+# -----------------------------------------------------------------------------
+# 1-D visualization helpers (conventions of the review-paper toy example,
+# experiments/toy1d, promoted here so that experiment code can share them)
+# -----------------------------------------------------------------------------
+
+import matplotlib as mpl
+import matplotlib.ticker as ticker
+from jax.scipy.special import logsumexp
+
+# Colors for plotting a 1-D GP emulator: mean, credible band, design points,
+# true target function.
+GP_COLORS_1D = {
+    'mean': '#AA3377',
+    'interval': '#EEBBDD',
+    'points': '#888888',
+    'true': '#000000',
+}
+
+
+def set_plot_theme_1d(font_scale: float = 3.0, linewidth: float = 3.0):
+    """
+    Plot theme for the 1-D illustrative figures: `set_plot_theme()` colors for
+    the posterior approximations, a large-font paper context, and no top/right
+    spines. Returns (approx_colors, gp_colors).
+    """
+    approx_colors = set_plot_theme()
+    sns.set_context('paper', font_scale=font_scale,
+                    rc={'lines.linewidth': linewidth, 'axes.linewidth': 1.5})
+    mpl.rcParams['axes.spines.right'] = False
+    mpl.rcParams['axes.spines.top'] = False
+    return approx_colors, dict(GP_COLORS_1D)
+
+
+def trajectory_band_stats(samples: Array,
+                          transform: str | None = None,
+                          interval_prob: float = 0.95) -> dict[str, Array]:
+    """
+    Pointwise mean and lower/upper quantiles of a set of trajectories.
+
+    `samples` is (n_traj, n_points), typically unnormalized log-density
+    trajectories on a grid. With `transform=None` the mean is the arithmetic mean
+    of the samples; with `transform='exp'` the mean is the log of the mean of the
+    exponentiated samples (i.e., the log of E[exp(f)]). The quantiles are
+    invariant to the monotone transform, so all statistics are returned on the
+    scale of `samples` (log scale for log-density trajectories).
+    """
+    samples = jnp.asarray(samples)
+    q_lower = 0.5 * (1 - interval_prob)
+
+    if transform is None:
+        mean = jnp.mean(samples, axis=0)
+    elif transform == 'exp':
+        mean = logsumexp(samples, axis=0) - jnp.log(samples.shape[0])
+    else:
+        raise ValueError(f'Invalid transform: {transform}')
+
+    lower = jnp.quantile(samples, q=q_lower, axis=0)
+    upper = jnp.quantile(samples, q=1 - q_lower, axis=0)
+
+    return {'mean': mean, 'lower': lower, 'upper': upper}
+
+
+def clipped_gaussian_band_stats(m: Array, sd: Array, b: Array,
+                                interval_prob: float = 0.95) -> dict[str, Array]:
+    """
+    Mean and central interval of Y = min(X, b), X ~ N(m, sd^2), elementwise.
+    The interval is the clipped interval of X (exact, since min(., b) is monotone).
+    """
+    from uncprop.utils.distribution import clipped_gaussian_mean
+
+    m, sd, b = jnp.asarray(m), jnp.asarray(sd), jnp.asarray(b)
+    z = norm.ppf(1 - (1 - interval_prob) / 2)
+    return {
+        'mean': clipped_gaussian_mean(m, sd**2, b),
+        'lower': jnp.minimum(m - z * sd, b),
+        'upper': jnp.minimum(m + z * sd, b),
+    }
+
+
+def clipped_lognormal_band_stats(m: Array, sd: Array, b: Array,
+                                 interval_prob: float = 0.95) -> dict[str, Array]:
+    """
+    Mean and central interval of Y = min(exp(X), exp(b)), X ~ N(m, sd^2),
+    elementwise. All values are returned on the log scale (log E[Y] and the
+    log of the interval endpoints), which avoids overflow.
+    """
+    from uncprop.utils.distribution import log_clipped_lognormal_mean
+
+    m, sd, b = jnp.asarray(m), jnp.asarray(sd), jnp.asarray(b)
+    z = norm.ppf(1 - (1 - interval_prob) / 2)
+    return {
+        'mean': log_clipped_lognormal_mean(m, sd**2, b),
+        'lower': jnp.minimum(m - z * sd, b),
+        'upper': jnp.minimum(m + z * sd, b),
+    }
+
+
+def format_log10_axis(ax: Axes, axis: str = 'y', max_ticks: int = 5):
+    """
+    Format an axis whose data are natural-log values so that ticks land on
+    powers of ten and are labelled as 10^k.
+    """
+    ln10 = float(jnp.log(10.0))
+    lo, hi = ax.get_ylim() if axis == 'y' else ax.get_xlim()
+    n_decades = max((hi - lo) / ln10, 1.0)
+    decades_per_tick = max(1, int(math.ceil(n_decades / max_ticks)))
+
+    def log_formatter(x, pos):
+        return f'$10^{{{int(round(x / ln10))}}}$'
+
+    ax_obj = ax.yaxis if axis == 'y' else ax.xaxis
+    ax_obj.set_major_locator(ticker.MultipleLocator(ln10 * decades_per_tick))
+    ax_obj.set_major_formatter(ticker.FuncFormatter(log_formatter))
+
+
+def plot_lognorm_1d(x: Array,
+                    mean: Array,
+                    sd: Array,
+                    colors: Mapping[str, str] | None = None,
+                    points: Array | None = None,
+                    true_y: Array | None = None,
+                    interval_prob: float = 0.95,
+                    interval_alpha: float = 0.3,
+                    ax: Axes | None = None,
+                    **kwargs):
+    """
+    Plot the pointwise marginals of a log-normal process exp(f), f ~ GP with
+    marginal mean `mean` and standard deviation `sd`, on a log-scale y-axis:
+    the log-normal mean exp(mean + sd^2/2) and a central interval. `true_y`
+    should be on the log scale.
+    """
+    log_mean_ln = mean + 0.5 * sd**2
+    z = norm.ppf(1 - (1 - interval_prob) / 2)
+
+    fig, ax = plot_marginal_pred_1d(x=x, mean=log_mean_ln,
+                                    lower=mean - z * sd, upper=mean + z * sd,
+                                    colors=colors, points=points, true_y=true_y,
+                                    interval_alpha=interval_alpha, ax=ax)
+    format_log10_axis(ax, axis='y')
+    return fig, ax

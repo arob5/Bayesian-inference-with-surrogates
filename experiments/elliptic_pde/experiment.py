@@ -130,8 +130,8 @@ class PDEReplicate(Replicate):
         # sampling distributions
         dists = {
             'exact': self.posterior,
-            'mean': self.posterior_surrogate.expected_surrogate_approx(),
-            'eup': self.posterior_surrogate.expected_density_approx()
+            'mean': self.posterior_surrogate.expected_surrogate_approx(include_nugget=True),
+            'eup': self.posterior_surrogate.expected_density_approx(include_nugget=True)
         }
 
         initial_position = self.posterior.prior.sample(key_init_mcmc)

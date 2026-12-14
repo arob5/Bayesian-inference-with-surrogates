@@ -147,10 +147,8 @@ def build_rkpcn_kernel(
         has shape ``(d,)``. The argument ``u`` is passed for use in
         enforcing support constraints.
     gp : GPJaxSurrogate
-        The GP surrogate model. Must support ``gp(u)`` for prediction,
-        ``gp.condition(given=(u, f))`` for conditioning, and
-        ``gp.condition_then_predict(u_new, given=(u, f))`` for
-        combined conditioning + prediction.
+        The GP surrogate model. Uses ``gp.predict(u, include_nugget=True)``
+        for prediction and ``gp.condition(u, f)`` for conditioning.
 
     Returns
     -------
@@ -196,7 +194,7 @@ def build_rkpcn_kernel(
         position = jnp.atleast_1d(jnp.squeeze(position))
         prop_tril = jnp.linalg.cholesky(prop_cov, upper=False)
 
-        f_init = gp(position).sample(key).reshape(gp.output_dim)
+        f_init = gp.predict(position, include_nugget=True).sample(key).reshape(gp.output_dim)
         lp_init = log_density_fn(f_init, position).squeeze()
 
         return RKPCNState(
@@ -251,7 +249,7 @@ def _f_update_pcn(
 
     # Univariate pCN: g(u) from f(u)
     # Get the GP marginal at u for the pCN mean and variance
-    gp_at_u = gp(u)
+    gp_at_u = gp.predict(u, include_nugget=True)
     gu = _pcn_proposal_univariate(key, fu, gp_at_u.mean, gp_at_u.chol, rho)
 
     # Update state
@@ -262,7 +260,7 @@ def _f_update_pcn(
     )
 
     # Condition GP on {u, g(u)} for subsequent u-updates
-    gp_conditioned = gp.condition(given=(u, gu))
+    gp_conditioned = gp.condition(u, gu)
 
     return state, gp_conditioned
 
@@ -423,7 +421,7 @@ def _single_u_step_and_condition(
     gv = _gp_sample_at(key_sample, gp_conditioned, v)
 
     # Condition GP on {v, g(v)} for subsequent steps
-    gp_conditioned = gp_conditioned.condition(given=(v, gv))
+    gp_conditioned = gp_conditioned.condition(v, gv)
 
     # MH accept/reject (same f trajectory, different u)
     lp_prop = log_density_fn(gv, v)
@@ -468,7 +466,7 @@ def _gp_sample_at(
     -------
     f_u : Array, shape (q,)
     """
-    pred = gp(u)
+    pred = gp.predict(u, include_nugget=True)
     return pred.sample(key).squeeze(0).reshape(gp.output_dim)
 
 

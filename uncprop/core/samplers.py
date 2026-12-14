@@ -732,7 +732,7 @@ def init_rkpcn_kernel(key: PRNGKey,
 
     Note that `log_density` and `gp` must be specified so that they can be called like
         key = jax.random.key(3532)
-        pred = gp(u) # predictive distribution
+        pred = gp.predict(u, include_nugget=True) # predictive distribution
         f_pred = pred.sample(key)
         lp_pred = log_density(f_pred, u)
 
@@ -740,10 +740,8 @@ def init_rkpcn_kernel(key: PRNGKey,
     not as a function of the parameter u. The argument `u` is still passed, as this is 
     useful in certain cases (e.g., constraining the support of u).
     
-    The Gaussian predictive distribution must 
-    satisfy the following:
-        - single input u: gp(u).sample() has shape (p,)
-        - multiple inputs u of shape (n,d): gp(u).sample() has shape (n,p)
+    The predictive includes the GP nugget, and samples have shape (1, q, n)
+    for n inputs.
 
     Notes:
         The notation used in the function body is as follows:
@@ -793,7 +791,7 @@ def init_rkpcn_kernel(key: PRNGKey,
     # init function
     def init_fn(key, initial_position, prop_cov):
         prop_cov_tril = jnp.linalg.cholesky(prop_cov, upper=False)
-        f_init = gp(initial_position).sample(key).reshape(gp.output_dim)
+        f_init = gp.predict(initial_position, include_nugget=True).sample(key).reshape(gp.output_dim)
         lp_init = log_density(f_init, initial_position).squeeze()
 
         return RKPCNState(position=initial_position,
@@ -955,13 +953,13 @@ def _just_in_time_pcn_proposal(key: PRNGKey,
     key_jit, key_proposal = jr.split(key, 2)
 
     # just-in-time sample [squeeze leading sample dimension]
-    f_jit = gp.condition_then_predict(u_jit, given=given).sample(key_jit).squeeze(0)
+    f_jit = gp.condition(*given).predict(u_jit, include_nugget=True).sample(key_jit).squeeze(0)
 
     # pCN proposal, realized at points (u, u_jit)
     u, fu = given
     U = jnp.vstack([u, u_jit])
     fU = jnp.hstack([jnp.reshape(fu, (gp.output_dim, 1)), jnp.reshape(f_jit, (gp.output_dim, 1))])
-    fU_dist = gp(U)
+    fU_dist = gp.predict(U, include_nugget=True)
     fU_prop = _pcn_proposal(key_proposal, fU, fU_dist.mean, fU_dist.chol, rho=rho)
 
     return fU_prop, f_jit.reshape(gp.output_dim)

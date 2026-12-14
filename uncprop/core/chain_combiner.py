@@ -753,6 +753,8 @@ def select_initial_positions(
     n_candidates: int = 500,
     n_trials: int = 100,
     candidate_method: str = 'lhc',
+    *,
+    include_nugget: bool,
 ) -> Array:
     """Select diverse starting positions for multi-chain MCMC.
 
@@ -787,6 +789,10 @@ def select_initial_positions(
     candidate_method : str
         Candidate generation scheme within the support; one of
         ``'lhc'`` or ``'uniform'``.
+    include_nugget : bool
+        Whether the GP trajectories sampled by ``'ep_direct_sampling'``
+        include the GP nugget (passed to ``sample_surrogate_pred``).
+        Not used by ``'uniform_support'``.
 
     Returns
     -------
@@ -805,6 +811,7 @@ def select_initial_positions(
             n_candidates=n_candidates,
             n_trials=n_trials,
             candidate_method=candidate_method,
+            include_nugget=include_nugget,
         )
 
     else:
@@ -818,6 +825,8 @@ def select_initial_positions_ep(
     n_candidates: int = 500,
     n_trials: int = 100,
     candidate_method: str = 'lhc',
+    *,
+    include_nugget: bool,
 ) -> Array:
     """EP-aware initial positions via direct GP trajectory sampling.
 
@@ -851,6 +860,8 @@ def select_initial_positions_ep(
         in the pool).
     candidate_method : str
         ``'lhc'`` or ``'uniform'``.
+    include_nugget : bool
+        Whether the sampled GP trajectories include the GP nugget.
 
     Returns
     -------
@@ -866,7 +877,7 @@ def select_initial_positions_ep(
 
     # 2. Sample n_trials joint surrogate trajectories at the candidates
     pred_samples = surrogate_post.sample_surrogate_pred(
-        key_traj, input=candidates, n=n_trials
+        key_traj, input=candidates, n=n_trials, include_nugget=include_nugget
     )
 
     # 3. Induced log-density at each candidate, per trajectory

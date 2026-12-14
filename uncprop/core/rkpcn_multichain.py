@@ -124,6 +124,7 @@ def run_rkpcn_chain(
         initial_position = select_initial_positions(
             key_init, surrogate_post=surrogate_post,
             n_chains=1, method='ep_direct_sampling',
+            include_nugget=True,
         )[0]
     initial_position = jnp.atleast_1d(jnp.squeeze(jnp.asarray(initial_position)))
 
@@ -286,6 +287,7 @@ def run_rkpcn_multi_chain(
         method=init_method,
         n_candidates=init_n_candidates,
         n_trials=init_n_trials,
+        include_nugget=True,
     )
     init_positions = np.array(init_positions)
     print(f'    positions: {init_positions}')

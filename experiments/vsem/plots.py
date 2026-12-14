@@ -32,7 +32,7 @@ def plot_gp_predictive(rep, grid=None, figsize=(14, 5)):
     if grid is None:
         grid = rep.grid
 
-    pred = rep.posterior_surrogate.surrogate(grid.flat_grid)
+    pred = rep.posterior_surrogate.surrogate.predict(grid.flat_grid, include_nugget=True)
     pred_mean = np.array(pred.mean.ravel())
     pred_std = np.array(pred.stdev.ravel())
     n = grid.n_points_per_dim
