@@ -398,7 +398,7 @@ class _MockLogDensSurrogatePost:
 
     Implements the three hooks used by select_initial_positions:
         - .support  : bounded (low, high) box
-        - .sample_surrogate_pred(key, input, n) -> (n, K) GP-like samples
+        - .sample_surrogate_pred(key, input, n, include_nugget) -> (n, K) GP-like samples
         - .log_density_from_samples(samp, input) -> (n, K)
 
     The "surrogate output" here is the log-density itself (as in the
@@ -416,7 +416,7 @@ class _MockLogDensSurrogatePost:
     def support(self):
         return self._support
 
-    def sample_surrogate_pred(self, key, input, n):
+    def sample_surrogate_pred(self, key, input, n, *, include_nugget):
         # Mean: -0.5 * ||x - center||^2 / width^2 (peaked log-density)
         mean = -0.5 * jnp.sum((input - self._center) ** 2, axis=1) / (self._width ** 2)
         noise = jr.normal(key, shape=(n, input.shape[0])) * 0.1
@@ -434,7 +434,7 @@ def test_select_positions_uniform_support():
 
     positions = select_initial_positions(
         jr.key(0), surrogate_post=surrogate_post,
-        n_chains=4, method='uniform_support')
+        n_chains=4, method='uniform_support', include_nugget=True)
 
     assert positions.shape == (4, 2)
     positions_np = np.asarray(positions)
@@ -453,7 +453,7 @@ def test_select_positions_ep_direct_sampling():
     positions = select_initial_positions(
         jr.key(0), surrogate_post=surrogate_post,
         n_chains=4, method='ep_direct_sampling',
-        n_candidates=200, n_trials=50)
+        n_candidates=200, n_trials=50, include_nugget=True)
 
     assert positions.shape == (4, 2)
     positions_np = np.asarray(positions)
@@ -474,7 +474,7 @@ def test_select_positions_unbounded_support_raises():
     with pytest.raises(ValueError, match='unbounded'):
         select_initial_positions(
             jr.key(0), surrogate_post=surrogate_post,
-            n_chains=4, method='uniform_support')
+            n_chains=4, method='uniform_support', include_nugget=True)
 
 
 def test_farthest_point_sampling():
