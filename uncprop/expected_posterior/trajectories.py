@@ -276,15 +276,17 @@ class JITTrajectory:
         gp, given = self._gp, state.given
         conditional_mean = gp.mean(x, given=given)[:, 0]
         conditional_variance = gp.variance(x, include_nugget=False, given=given)[:, 0]
-        draw = conditional_variance > self._conditioning_threshold * gp.prior_variance(x)[:, 0]
+        outputs_to_condition = (conditional_variance
+                                > self._conditioning_threshold * gp.prior_variance(x)[:, 0])
 
         xi = jr.normal(key, conditional_mean.shape)
-        f = conditional_mean + jnp.where(draw, jnp.sqrt(conditional_variance) * xi, 0.0)
+        noise = jnp.where(outputs_to_condition, jnp.sqrt(conditional_variance) * xi, 0.0)
+        f = conditional_mean + noise
 
+        new_given = gp.condition_on(given, x, f, outputs_to_condition=outputs_to_condition)
         full = given.count >= given.max_points
-        new_state = JITState(given=gp.condition_on(given, x, f, outputs_to_condition=draw),
-                             overflowed=state.overflowed | (jnp.any(draw) & full))
-        return new_state, f
+        overflowed = state.overflowed | (jnp.any(outputs_to_condition) & full)
+        return JITState(given=new_given, overflowed=overflowed), f
 
 
 # -----------------------------------------------------------------------------
