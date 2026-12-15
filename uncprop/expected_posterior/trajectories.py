@@ -43,7 +43,11 @@ TrajectoryState: TypeAlias = Any
 
 
 class TrajectoryModel(Protocol):
-    """The interface that the theta-kernel and the schedules rely on."""
+    """A sample path f: R^d -> R^q of an emulator, represented by a state.
+
+    `init` returns the state of a fresh path. `evaluate` queries the path at
+    one input x and returns f(x) with the state after the query.
+    """
 
     @property
     def output_dim(self) -> int:
@@ -56,7 +60,7 @@ class TrajectoryModel(Protocol):
 
     def evaluate(self, key: PRNGKey, state: TrajectoryState,
                  x: ArrayLike) -> tuple[TrajectoryState, Array]:
-        """f(x) for the trajectory in `state`, and the state after the request.
+        """f(x) for the trajectory in `state`, and the state after the query.
 
         Args:
             key: PRNG key.
@@ -203,7 +207,7 @@ class JITState(NamedTuple):
 
 class JITTrajectory:
     r"""
-    Exact trajectories f ~ nu of the latent GP posterior, realized one request at a time.
+    Exact trajectories f ~ nu of the latent GP posterior, realized one query at a time.
 
     Notation follows `GPJaxSurrogate`: mu and c are the latent posterior mean
     and covariance, k the prior kernel, and A(x) = L_design^{-1} k(X, x). Per
@@ -211,7 +215,7 @@ class JITTrajectory:
 
         L L^T = c(u, u),        beta = L^{-1} (f(u) - mu(u)).
 
-    A request at a new input x computes
+    A query at a new input x computes
 
         c(u, x) = k(u, x) - A(u)^T A(x),
         v       = L^{-1} c(u, x),        s^2 = c(x, x) - |v|^2,
@@ -222,18 +226,18 @@ class JITTrajectory:
 
     a draw from the latent conditional law of f(x) given f(u). The point is
     then stored: L gains the row [v^T, s] and beta the entry xi. Any sequence
-    of requests therefore gives values with the joint law of f ~ nu at the
-    requested points. A(u_i) is stored with each point, so a request whitens
+    of queries therefore gives values with the joint law of f ~ nu at the
+    queried points. A(u_i) is stored with each point, so a query whitens
     only x against the design.
 
     Skip rule: if s^2 <= eps k(x, x), the point is not stored for that output
     and the conditional mean mu(x) + v^T beta is returned. The value is then
     determined to within sqrt(eps) prior standard deviations. This is the only
     approximation. It keeps every diagonal entry of L above sqrt(eps k), so L
-    stays well-conditioned when requested points cluster. With eps = 0 the
+    stays well-conditioned when queried points cluster. With eps = 0 the
     computation is exact up to round-off.
 
-    At most M points are stored. A request that should store a point when all M
+    At most M points are stored. A query that should store a point when all M
     rows are used returns a correct conditional draw, stores nothing, and sets
     `overflowed`; later values are then no longer consistent with that draw.
     The caller chooses M and checks the flag after a run.
@@ -292,7 +296,7 @@ class JITTrajectory:
 
     def evaluate(self, key: PRNGKey, state: JITState,
                  x: ArrayLike) -> tuple[JITState, Array]:
-        """f(x) for the trajectory in `state`, and the state after the request.
+        """f(x) for the trajectory in `state`, and the state after the query.
 
         x is stored for each output that draws a new value, unless all M rows
         are used. See the class docstring for the computation, the skip rule
@@ -373,11 +377,11 @@ class JITTrajectory:
 
 class IndependentMarginals:
     r"""
-    A fresh draw from the pointwise marginal at every request:
+    A fresh draw from the pointwise marginal at every query:
 
         f(x) = mu(x) + sqrt(v(x)) xi,        xi ~ N(0, 1),
 
-    independent of every earlier request, where v is the latent variance or
+    independent of every earlier query, where v is the latent variance or
     the variance with the nugget. This is not a trajectory of any process; it
     is what the MCwM and pseudo-marginal heuristics do. The model is stateless.
     """

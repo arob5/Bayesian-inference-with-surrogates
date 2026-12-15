@@ -4,10 +4,10 @@ Tests for the trajectory models in uncprop/expected_posterior/trajectories.py.
 1. Finite rank: evaluation, and the law of init and pcn_step.
 2. JIT: values equal a sequential Cholesky draw, and over many chains have the
    latent joint law.
-3. JIT: a request at a stored point returns the stored value.
-4. JIT: numerical safety on a tight cluster of requests.
+3. JIT: a query at a stored point returns the stored value.
+4. JIT: numerical safety on a tight cluster of queries.
 5. JIT: the maximum number of conditioning points.
-6. Independent marginals: pointwise law, and independence between requests.
+6. Independent marginals: pointwise law, and independence between queries.
 7. jax.jit, jax.vmap and lax.scan give the eager values.
 
 Monte Carlo checks use a tolerance of 5 standard errors.
@@ -48,7 +48,7 @@ def gp():
 
 @pytest.fixture(scope='module')
 def points():
-    """Five request points, shape (5, 2)."""
+    """Five query points, shape (5, 2)."""
     return jnp.asarray(jr.uniform(jr.key(1), (5, 2)))
 
 
@@ -128,7 +128,7 @@ def test_finite_rank_pcn_step(finite_rank):
 # ---------------------------------------------------------------------------
 
 def test_jit_equals_sequential_cholesky_draw(gp, points):
-    """Without skips, the values are mu + chol(c(x, x)) xi, with xi_i the draw of request i."""
+    """Without skips, the values are mu + chol(c(x, x)) xi, with xi_i the draw of query i."""
     model = JITTrajectory(gp, max_conditioning_points=5)
     key = jr.key(7)
     state, f = evaluate_sequence(model, key, model.init(key), points)       # f (5, q)
@@ -154,7 +154,7 @@ def test_jit_joint_law(gp, points):
 # 3. JIT: consistency
 # ---------------------------------------------------------------------------
 
-def test_jit_repeat_request_returns_stored_value(gp, points):
+def test_jit_repeat_query_returns_stored_value(gp, points):
     model = JITTrajectory(gp, max_conditioning_points=5)
     state, f = evaluate_sequence(model, jr.key(9), model.init(jr.key(0)), points[:3])
     for i in range(3):
@@ -236,7 +236,7 @@ def test_independent_marginals_law(gp, points, include_nugget):
     assert_moments(f, gp.mean(x)[:, 0], np.diag(variance))
 
 
-def test_independent_marginals_requests_are_independent(gp, points):
+def test_independent_marginals_queries_are_independent(gp, points):
     model = IndependentMarginals(gp, include_nugget=False)
     x = points[0]
     repeated = jnp.stack([x, x])
