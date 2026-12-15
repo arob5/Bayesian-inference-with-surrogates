@@ -1,16 +1,19 @@
 r"""
-Trajectory models: producers of emulator values f(x) for one MCMC chain.
+Trajectory models: representations of an emulator trajectory (sample path).
 
-A trajectory model gives a chain the value f(x) of "its" emulator trajectory at
-a requested input x. The models differ in what that trajectory is:
+A trajectory model represents a sample path f of an emulator, exactly or
+approximately. The path is queried at points x: each query returns f(x) and
+the trajectory state after the query. The models differ in how the path is
+represented:
 
 - `FiniteRankTrajectory`: f = m + Phi z with a fixed feature map Phi and
-  coefficients z ~ N(0, I). The state is z.
+  coefficients z ~ N(0, I). The state is z, and a query does not change it.
 - `JITTrajectory`: an exact draw f ~ nu from the latent GP posterior,
-  realized one request at a time. The state holds the values realized so far.
+  realized one query at a time. The state holds the values realized so far,
+  and a query at a new point adds that point.
 - `IndependentMarginals`: a fresh draw from the pointwise marginal at every
-  request. This is not a trajectory of any process; it is what the MCwM and
-  pseudo-marginal heuristics do.
+  query. This is not a sample path of any process; it is what the MCwM and
+  pseudo-marginal heuristics do. There is no state.
 
 Conventions shared by all models:
 
@@ -20,7 +23,7 @@ Conventions shared by all models:
   States are pytrees (`NamedTuple`s, or None for a stateless model), so the
   methods can be used under `jax.jit`, `jax.vmap` and `lax.scan` with the model
   closed over.
-- Every request returns the new state with the value, `(state, f)`.
+- Every query returns the state after the query with the value, `(state, f)`.
 - Keys come first, and every method takes one, even when it does not use it.
 """
 from __future__ import annotations
