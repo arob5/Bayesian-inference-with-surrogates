@@ -305,15 +305,15 @@ class JITTrajectory:
         """
         gp = self._gp
         x = jnp.asarray(x)
-        whitened_x = gp.whitened_design_cross_covariance(x)[..., 0]               # (q, n)
+        design_Linv_kXx = gp.whitened_design_cross_covariance(x)[..., 0]          # (q, n)
         mean_x = gp.mean(x)[:, 0]                                                  # (q,)
         prior_variance_x = gp.prior_cross_covariance(x, x)[:, 0, 0]               # (q,)
-        latent_variance_x = prior_variance_x - jnp.sum(jnp.square(whitened_x), axis=-1)
+        latent_variance_x = prior_variance_x - jnp.sum(jnp.square(design_Linv_kXx), axis=-1)
 
         # c(u, x), with rows an output did not store set to zero.
         prior_cross_cov = gp.prior_cross_covariance(state.conditioning_inputs, x)[..., 0]
         explained_cross_cov = jnp.einsum('qnm,qn->qm',
-                                         state.whitened_design_cross_covariance, whitened_x)
+                                         state.whitened_design_cross_covariance, design_Linv_kXx)
         cross_cov = jnp.where(state.stored, prior_cross_cov - explained_cross_cov, 0.0)
 
         v = solve_triangular(state.lower_cholesky, cross_cov[..., None], lower=True)[..., 0]
@@ -327,11 +327,11 @@ class JITTrajectory:
 
         has_room = state.count < self._max_conditioning_points
         store = draw & has_room                                                    # (q,)
-        new_state = self._store(state, x, whitened_x, v, conditional_sd, xi, store)
+        new_state = self._store(state, x, design_Linv_kXx, v, conditional_sd, xi, store)
         new_state = new_state._replace(overflowed=state.overflowed | jnp.any(draw & ~has_room))
         return new_state, f
 
-    def _store(self, state: JITState, x: Array, whitened_x: Array, v: Array,
+    def _store(self, state: JITState, x: Array, design_Linv_kXx: Array, v: Array,
                conditional_sd: Array, xi: Array, store: Array) -> JITState:
         r"""Write x into row i = count for the outputs in `store`.
 
@@ -358,7 +358,7 @@ class JITTrajectory:
             lower_cholesky=write(state.lower_cholesky, factor_row, axis=1),
             whitened_values=write(state.whitened_values, jnp.where(store, xi, 0.0), axis=1),
             whitened_design_cross_covariance=write(state.whitened_design_cross_covariance,
-                                                   whitened_x, axis=2),
+                                                   design_Linv_kXx, axis=2),
             stored=write(state.stored, store, axis=1),
             count=state.count + any_stored.astype(state.count.dtype),
         )

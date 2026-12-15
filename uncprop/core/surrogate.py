@@ -692,8 +692,8 @@ class GPJaxSurrogate(Surrogate):
             Array of shape (q, m).
         """
         x = self._reshape_inputs(x)
-        whitened = self.whitened_design_cross_covariance(x)
-        return self._prior_mean(x) + jnp.einsum('qnm,qn->qm', whitened, self._alpha)
+        Linv_kXx = self.whitened_design_cross_covariance(x)
+        return self._prior_mean(x) + jnp.einsum('qnm,qn->qm', Linv_kXx, self._alpha)
 
     def variance(self, x: ArrayLike, *, include_nugget: bool) -> Array:
         r"""Pointwise posterior variance c(x_i, x_i) = k(x_i, x_i) - |A(x_i)|^2.
@@ -710,8 +710,8 @@ class GPJaxSurrogate(Surrogate):
             Array of shape (q, m).
         """
         x = self._reshape_inputs(x)
-        whitened = self.whitened_design_cross_covariance(x)
-        latent_variance = self._prior_variance(x) - jnp.sum(jnp.square(whitened), axis=1)
+        Linv_kXx = self.whitened_design_cross_covariance(x)
+        latent_variance = self._prior_variance(x) - jnp.sum(jnp.square(Linv_kXx), axis=1)
         latent_variance = jnp.maximum(latent_variance, 0.0)
         if include_nugget:
             return latent_variance + self._nugget[:, None]
@@ -751,10 +751,10 @@ class GPJaxSurrogate(Surrogate):
         Returns:
             Array of shape (q, m1, m2).
         """
-        whitened_1 = self.whitened_design_cross_covariance(x1)
-        whitened_2 = self.whitened_design_cross_covariance(x2)
+        Linv_kXx1 = self.whitened_design_cross_covariance(x1)
+        Linv_kXx2 = self.whitened_design_cross_covariance(x2)
         return (self.prior_cross_covariance(x1, x2)
-                - jnp.einsum('qnm,qnk->qmk', whitened_1, whitened_2))
+                - jnp.einsum('qnm,qnk->qmk', Linv_kXx1, Linv_kXx2))
 
     def prior_cross_covariance(self, x1: ArrayLike, x2: ArrayLike) -> Array:
         r"""Prior kernel k(x1, x2) of each output.
@@ -838,7 +838,7 @@ class GPJaxSurrogate(Surrogate):
         y = jnp.asarray(y).reshape(-1, self.output_dim)
         n, k = self._design.n, x.shape[0]
 
-        whitened = self.whitened_design_cross_covariance(x)               # (q, n, k)
+        Linv_kXx = self.whitened_design_cross_covariance(x)               # (q, n, k)
         schur = self.covariance(x, include_nugget=True)                   # (q, k, k)
         schur_lower_cholesky = jnp.linalg.cholesky(schur)
         residual = y.T - self.mean(x)                                     # (q, k)
@@ -847,7 +847,7 @@ class GPJaxSurrogate(Surrogate):
         q = self.output_dim
         lower_cholesky = jnp.zeros((q, n + k, n + k))
         lower_cholesky = lower_cholesky.at[:, :n, :n].set(self._lower_cholesky)
-        lower_cholesky = lower_cholesky.at[:, n:, :n].set(jnp.swapaxes(whitened, 1, 2))
+        lower_cholesky = lower_cholesky.at[:, n:, :n].set(jnp.swapaxes(Linv_kXx, 1, 2))
         lower_cholesky = lower_cholesky.at[:, n:, n:].set(schur_lower_cholesky)
         alpha = jnp.concatenate([self._alpha, alpha_new], axis=1)
 

@@ -167,9 +167,9 @@ def test_cross_covariance_pieces_match_dense(synthetic):
         prior_covs.append(rbf(x1, x2, ell, var))
         explained_covs.append(rbf(x1, X, ell, var) @ np.linalg.solve(system, rbf(X, x2, ell, var)))
 
-    whitened_1 = gp.whitened_design_cross_covariance(x1)
-    whitened_2 = gp.whitened_design_cross_covariance(x2)
-    explained = jnp.einsum('qnm,qnk->qmk', whitened_1, whitened_2)
+    Linv_kXx1 = gp.whitened_design_cross_covariance(x1)
+    Linv_kXx2 = gp.whitened_design_cross_covariance(x2)
+    explained = jnp.einsum('qnm,qnk->qmk', Linv_kXx1, Linv_kXx2)
     assert_close(gp.prior_cross_covariance(x1, x2), np.stack(prior_covs))
     assert_close(explained, np.stack(explained_covs))
     assert_close(gp.cross_covariance(x1, x2), gp.prior_cross_covariance(x1, x2) - explained)
