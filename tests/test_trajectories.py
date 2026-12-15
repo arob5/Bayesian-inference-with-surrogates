@@ -4,7 +4,8 @@ Tests for the trajectory models in uncprop/expected_posterior/trajectories.py.
 1. Finite rank: evaluation, and the law of init and pcn_step.
 2. JIT: values equal a sequential Cholesky draw, and over many chains have the
    latent joint law.
-3. JIT: a query at a stored point returns the stored value.
+3. JIT: a query at a stored point returns the stored value, and a compiled
+   query solves against each factor once.
 4. JIT: numerical safety on a tight cluster of queries.
 5. JIT: the maximum number of conditioning points.
 6. Independent marginals: pointwise law, and independence between queries.
@@ -132,7 +133,7 @@ def test_jit_equals_sequential_cholesky_draw(gp, points):
     model = JITTrajectory(gp, max_conditioning_points=5)
     key = jr.key(7)
     state, f = evaluate_sequence(model, key, model.init(key), points)       # f (5, q)
-    assert int(state.count) == 5 and bool(jnp.all(state.stored))
+    assert int(state.given.count) == 5 and bool(jnp.all(state.given.conditioned))
 
     xi = jax.vmap(lambda k: jr.normal(k, (gp.output_dim,)))(jr.split(key, 5))   # (5, q)
     lower = jnp.linalg.cholesky(gp.covariance(points, include_nugget=False))  # (q, 5, 5)
@@ -159,10 +160,20 @@ def test_jit_repeat_query_returns_stored_value(gp, points):
     state, f = evaluate_sequence(model, jr.key(9), model.init(jr.key(0)), points[:3])
     for i in range(3):
         repeat_state, f_repeat = model.evaluate(jr.key(10 + i), state, points[i])
-        prior_sd = jnp.sqrt(gp.prior_cross_covariance(points[i], points[i])[:, 0, 0])
+        prior_sd = jnp.sqrt(gp.prior_variance(points[i])[:, 0])
         bound = np.sqrt(model.conditioning_threshold) * prior_sd
         assert np.all(np.abs(f_repeat - f[i]) <= bound)
-        assert int(repeat_state.count) == 3
+        assert int(repeat_state.given.count) == 3
+
+
+@pytest.mark.skipif(jax.default_backend() != 'cpu', reason='counts CPU LAPACK solve calls')
+def test_jit_query_merges_repeated_solves(gp, points):
+    """mean, variance and condition_on each whiten x; under jit XLA keeps one solve
+    against the design factor and one against the conditioning factor."""
+    model = JITTrajectory(gp, max_conditioning_points=5)
+    lowered = jax.jit(model.evaluate).lower(jr.key(0), model.init(jr.key(0)), points[0])
+    compiled = lowered.compile().as_text()
+    assert compiled.count('custom_call_target="lapack_dtrsm_ffi"') == 2
 
 
 # ---------------------------------------------------------------------------
@@ -178,7 +189,7 @@ def test_jit_tight_cluster_without_threshold_is_finite(gp):
     cluster = tight_cluster(200)
     model = JITTrajectory(gp, max_conditioning_points=200, conditioning_threshold=0.0)
     state, f = evaluate_sequence(model, jr.key(12), model.init(jr.key(0)), cluster)
-    assert int(state.count) > 1                     # points were stored, not all skipped
+    assert int(state.given.count) > 1               # points were stored, not all skipped
     assert bool(jnp.all(jnp.isfinite(f)))
 
 
@@ -186,12 +197,12 @@ def test_jit_threshold_bounds_factor_diagonal(gp):
     cluster = tight_cluster(200)
     model = JITTrajectory(gp, max_conditioning_points=200)
     state, f = evaluate_sequence(model, jr.key(13), model.init(jr.key(0)), cluster)
-    assert int(state.count) == 1                    # the cluster is resolved by its first point
+    assert int(state.given.count) == 1              # the cluster is resolved by its first point
     assert bool(jnp.all(jnp.isfinite(f)))
-    prior_variance = gp.prior_cross_covariance(cluster[0], cluster[0])[:, 0, 0]
-    diagonal = jnp.diagonal(state.lower_cholesky, axis1=1, axis2=2)           # (q, M)
+    prior_variance = gp.prior_variance(cluster[0])[:, 0]
+    diagonal = jnp.diagonal(state.given.lower_cholesky, axis1=1, axis2=2)     # (q, M)
     for j in range(gp.output_dim):
-        stored_diagonal = diagonal[j][state.stored[j]]
+        stored_diagonal = diagonal[j][state.given.conditioned[j]]
         assert stored_diagonal.size >= 1
         assert float(stored_diagonal.min()) >= np.sqrt(model.conditioning_threshold * prior_variance[j])
 
@@ -203,16 +214,16 @@ def test_jit_threshold_bounds_factor_diagonal(gp):
 def test_jit_overflow(gp, points):
     model = JITTrajectory(gp, max_conditioning_points=3)
     state, _ = evaluate_sequence(model, jr.key(14), model.init(jr.key(0)), points[:3])
-    assert int(state.count) == 3 and not bool(state.overflowed)
+    assert int(state.given.count) == 3 and not bool(state.overflowed)
 
     repeat_state, _ = model.evaluate(jr.key(15), state, points[0])            # a skip: no overflow
     assert not bool(repeat_state.overflowed)
 
     full_state, f = model.evaluate(jr.key(16), state, points[3])
-    assert bool(full_state.overflowed) and int(full_state.count) == 3
+    assert bool(full_state.overflowed) and int(full_state.given.count) == 3
     assert bool(jnp.all(jnp.isfinite(f)))
-    for field in ('conditioning_inputs', 'lower_cholesky', 'whitened_values', 'stored'):
-        np.testing.assert_array_equal(getattr(full_state, field), getattr(state, field))
+    for stored, original in zip(full_state.given, state.given):
+        np.testing.assert_array_equal(stored, original)
 
 
 def test_jit_constructor_checks(gp):

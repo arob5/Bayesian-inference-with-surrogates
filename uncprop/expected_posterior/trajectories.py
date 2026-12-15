@@ -33,9 +33,8 @@ from typing import Any, NamedTuple, Protocol, TypeAlias
 
 import jax.numpy as jnp
 import jax.random as jr
-from jax.scipy.linalg import solve_triangular
 
-from uncprop.core.surrogate import GPJaxSurrogate
+from uncprop.core.surrogate import GPConditioningSet, GPJaxSurrogate
 from uncprop.custom_types import Array, ArrayLike, PRNGKey
 
 # The state of one trajectory: a pytree (a NamedTuple), or None for a stateless model.
@@ -175,32 +174,15 @@ class FiniteRankTrajectory:
 # -----------------------------------------------------------------------------
 
 class JITState(NamedTuple):
-    r"""State of a `JITTrajectory`: the points at which the trajectory has been realized.
-
-    Buffers have room for M points; the first `count` rows are used. A row is
-    used when at least one output stored the point; `stored` records which.
-    For an output that did not store row i, row i of its factor is the
-    identity row and its entries in `whitened_values` are 0.
+    """State of a `JITTrajectory`.
 
     Attributes:
-        conditioning_inputs: the stored points u_1, ..., u_M, shape (M, d).
-        lower_cholesky: L with L L^T = c(u, u) on the stored points, padded
-            with identity rows, shape (q, M, M).
-        whitened_values: beta = L^{-1} (f(u) - mu(u)), padded with zeros,
-            shape (q, M).
-        whitened_design_cross_covariance: A(u_i) = L_design^{-1} k(X, u_i) of
-            the stored points, padded with zeros, shape (q, n, M).
-        stored: whether output j stored row i, shape (q, M).
-        count: the number of rows used.
+        given: the points at which the trajectory has been realized, with their
+            values, as a conditioning set of the GP.
         overflowed: whether a point that should have been stored was not,
-            because all M rows were used.
+            because the set was full.
     """
-    conditioning_inputs: Array
-    lower_cholesky: Array
-    whitened_values: Array
-    whitened_design_cross_covariance: Array
-    stored: Array
-    count: Array
+    given: GPConditioningSet
     overflowed: Array
 
 
@@ -208,36 +190,27 @@ class JITTrajectory:
     r"""
     Exact trajectories f ~ nu of the latent GP posterior, realized one query at a time.
 
-    Notation follows `GPJaxSurrogate`: mu and c are the latent posterior mean
-    and covariance, k the prior kernel, and A(x) = L_design^{-1} k(X, x). Per
-    output, after the trajectory has been realized at u_1, ..., u_m,
+    Notation follows `GPJaxSurrogate`. The state holds the values f(u) realized
+    so far, as a `GPConditioningSet`. A query at x draws
 
-        L L^T = c(u, u),        beta = L^{-1} (f(u) - mu(u)).
+        f(x) = mean(x | f(u)) + sd(x | f(u)) xi,        xi ~ N(0, 1),
 
-    A query at a new input x computes
+    from the latent conditional law of f(x) given f(u), and adds (x, f(x)) to
+    the set. Any sequence of queries therefore gives values with the joint law
+    of f ~ nu at the queried points. The conditioning itself is done by the
+    GP (`mean`, `variance` and `condition_on` with `given`); this class draws
+    the values, applies the skip rule and tracks overflow.
 
-        c(u, x) = k(u, x) - A(u)^T A(x),
-        v       = L^{-1} c(u, x),        s^2 = c(x, x) - |v|^2,
+    Skip rule: if the conditional variance at x is at most eps k(x, x), where
+    k(x, x) is the prior variance, the point is not stored for that output and
+    the conditional mean is returned. The value is then determined to within
+    sqrt(eps) prior standard deviations. This is the only approximation. It
+    keeps every diagonal entry of the conditioning factor above sqrt(eps k), so
+    the factor stays well-conditioned when queried points cluster. With
+    eps = 0 the computation is exact up to round-off.
 
-    and returns
-
-        f(x) = mu(x) + v^T beta + s xi,        xi ~ N(0, 1),
-
-    a draw from the latent conditional law of f(x) given f(u). The point is
-    then stored: L gains the row [v^T, s] and beta the entry xi. Any sequence
-    of queries therefore gives values with the joint law of f ~ nu at the
-    queried points. A(u_i) is stored with each point, so a query whitens
-    only x against the design.
-
-    Skip rule: if s^2 <= eps k(x, x), the point is not stored for that output
-    and the conditional mean mu(x) + v^T beta is returned. The value is then
-    determined to within sqrt(eps) prior standard deviations. This is the only
-    approximation. It keeps every diagonal entry of L above sqrt(eps k), so L
-    stays well-conditioned when queried points cluster. With eps = 0 the
-    computation is exact up to round-off.
-
-    At most M points are stored. A query that should store a point when all M
-    rows are used returns a correct conditional draw, stores nothing, and sets
+    At most M points are stored. A query that should store a point when the set
+    is full returns a correct conditional draw, stores nothing, and sets
     `overflowed`; later values are then no longer consistent with that draw.
     The caller chooses M and checks the flag after a run.
 
@@ -281,25 +254,16 @@ class JITTrajectory:
 
     def init(self, key: PRNGKey) -> JITState:
         """An empty state: nothing realized yet. `key` is unused."""
-        q, M = self._gp.output_dim, self._max_conditioning_points
-        d, n = self._gp.input_dim, self._gp.design.n
-        return JITState(
-            conditioning_inputs=jnp.zeros((M, d)),
-            lower_cholesky=jnp.broadcast_to(jnp.eye(M), (q, M, M)),
-            whitened_values=jnp.zeros((q, M)),
-            whitened_design_cross_covariance=jnp.zeros((q, n, M)),
-            stored=jnp.zeros((q, M), dtype=bool),
-            count=jnp.zeros((), dtype=jnp.int32),
-            overflowed=jnp.zeros((), dtype=bool),
-        )
+        return JITState(given=self._gp.empty_conditioning_set(self._max_conditioning_points),
+                        overflowed=jnp.zeros((), dtype=bool))
 
     def evaluate(self, key: PRNGKey, state: JITState,
                  x: ArrayLike) -> tuple[JITState, Array]:
         """f(x) for the trajectory in `state`, and the state after the query.
 
-        x is stored for each output that draws a new value, unless all M rows
-        are used. See the class docstring for the computation, the skip rule
-        and what happens when all M rows are used.
+        x is stored for each output that draws a new value, unless the set is
+        full. See the class docstring for the skip rule and what happens when
+        the set is full.
 
         Args:
             key: PRNG key for xi.
@@ -309,65 +273,18 @@ class JITTrajectory:
         Returns:
             (state, f) with f of shape (q,).
         """
-        gp = self._gp
-        x = jnp.asarray(x)
-        design_Linv_kXx = gp.whitened_design_cross_covariance(x)[..., 0]          # (q, n)
-        mean_x = gp.mean(x)[:, 0]                                                  # (q,)
-        prior_variance_x = gp.prior_cross_covariance(x, x)[:, 0, 0]               # (q,)
-        latent_variance_x = prior_variance_x - jnp.sum(jnp.square(design_Linv_kXx), axis=-1)
+        gp, given = self._gp, state.given
+        conditional_mean = gp.mean(x, given=given)[:, 0]
+        conditional_variance = gp.variance(x, include_nugget=False, given=given)[:, 0]
+        draw = conditional_variance > self._conditioning_threshold * gp.prior_variance(x)[:, 0]
 
-        # c(u, x), with rows an output did not store set to zero.
-        prior_cross_cov = gp.prior_cross_covariance(state.conditioning_inputs, x)[..., 0]
-        explained_cross_cov = jnp.einsum('qnm,qn->qm',
-                                         state.whitened_design_cross_covariance, design_Linv_kXx)
-        cross_cov = jnp.where(state.stored, prior_cross_cov - explained_cross_cov, 0.0)
-
-        v = solve_triangular(state.lower_cholesky, cross_cov[..., None], lower=True)[..., 0]
-        conditional_variance = latent_variance_x - jnp.sum(jnp.square(v), axis=-1)
-        conditional_mean = mean_x + jnp.sum(v * state.whitened_values, axis=-1)
-
-        draw = conditional_variance > self._conditioning_threshold * prior_variance_x
-        conditional_sd = jnp.sqrt(jnp.maximum(conditional_variance, 0.0))
         xi = jr.normal(key, conditional_mean.shape)
-        f = conditional_mean + jnp.where(draw, conditional_sd * xi, 0.0)
+        f = conditional_mean + jnp.where(draw, jnp.sqrt(conditional_variance) * xi, 0.0)
 
-        has_room = state.count < self._max_conditioning_points
-        store = draw & has_room                                                    # (q,)
-        new_state = self._store(state, x, design_Linv_kXx, v, conditional_sd, xi, store)
-        new_state = new_state._replace(overflowed=state.overflowed | jnp.any(draw & ~has_room))
+        full = given.count >= given.max_points
+        new_state = JITState(given=gp.condition_on(given, x, f, outputs_to_condition=draw),
+                             overflowed=state.overflowed | (jnp.any(draw) & full))
         return new_state, f
-
-    def _store(self, state: JITState, x: Array, design_Linv_kXx: Array, v: Array,
-               conditional_sd: Array, xi: Array, store: Array) -> JITState:
-        r"""Write x into row i = count for the outputs in `store`.
-
-        For an output that stores x, row i of L becomes [v^T, s] (v is zero
-        beyond the used rows) and beta_i = xi, since
-
-            beta_i = (f(x) - mu(x) - v^T beta) / s = xi.
-
-        Row i stays the identity row with beta_i = 0 for the other outputs. If no
-        output stores x, the state is returned unchanged.
-        """
-        any_stored = jnp.any(store)
-        row = jnp.minimum(state.count, self._max_conditioning_points - 1)
-        unit_row = jnp.arange(self._max_conditioning_points) == row                # (M,)
-        factor_row = jnp.where(store[:, None], v + conditional_sd[:, None] * unit_row, unit_row)
-
-        def write(buffer, value, axis):
-            """Set buffer[..., row, ...] (at `axis`) to value if any output stores x."""
-            index = (slice(None),) * axis + (row,)
-            return buffer.at[index].set(jnp.where(any_stored, value, buffer[index]))
-
-        return state._replace(
-            conditioning_inputs=write(state.conditioning_inputs, x, axis=0),
-            lower_cholesky=write(state.lower_cholesky, factor_row, axis=1),
-            whitened_values=write(state.whitened_values, jnp.where(store, xi, 0.0), axis=1),
-            whitened_design_cross_covariance=write(state.whitened_design_cross_covariance,
-                                                   design_Linv_kXx, axis=2),
-            stored=write(state.stored, store, axis=1),
-            count=state.count + any_stored.astype(state.count.dtype),
-        )
 
 
 # -----------------------------------------------------------------------------

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import TypeAlias
+from typing import NamedTuple, TypeAlias
 from collections.abc import Callable
 
 import jax
@@ -561,6 +561,45 @@ class FwdModelGaussianSurrogate(SurrogateDistribution):
 # -----------------------------------------------------------------------------
 
 
+class GPConditioningSet(NamedTuple):
+    r"""Noise-free values of the latent f at a set of points, for conditioning a `GPJaxSurrogate`.
+
+    Built by `GPJaxSurrogate.empty_conditioning_set` and extended by
+    `GPJaxSurrogate.condition_on`. A set is never modified in place.
+
+    Notation follows `GPJaxSurrogate`: mu and c are the latent posterior mean
+    and covariance given the design, and A(x) = L^{-1} k(X, x). Per output, with
+    u the points the output is conditioned on,
+
+        L_c L_c^T = c(u, u),        beta = L_c^{-1} (f(u) - mu(u)).
+
+    Buffers have room for M points, and the first `count` rows are used. A row
+    is used when at least one output is conditioned on it; `conditioned`
+    records which. For an output not conditioned on row i, row i of its factor
+    is the identity row and its entry of beta is 0, so the row has no effect.
+
+    Attributes:
+        inputs: the points u_1, ..., u_M, shape (M, d).
+        lower_cholesky: L_c, padded with identity rows, shape (q, M, M).
+        whitened_values: beta, padded with zeros, shape (q, M).
+        whitened_design_cross_covariance: A(u_i) for each point, padded with
+            zeros, shape (q, n, M).
+        conditioned: whether output j is conditioned on row i, shape (q, M).
+        count: the number of rows used.
+    """
+    inputs: Array
+    lower_cholesky: Array
+    whitened_values: Array
+    whitened_design_cross_covariance: Array
+    conditioned: Array
+    count: Array
+
+    @property
+    def max_points(self) -> int:
+        """M, the most points the set can hold."""
+        return self.inputs.shape[-2]
+
+
 class GPJaxSurrogate(Surrogate):
     r"""
     A Gaussian process surrogate for a function f: R^d -> R^q, wrapping a fitted
@@ -588,6 +627,10 @@ class GPJaxSurrogate(Surrogate):
     The predictive distribution of a noisy observation of f at x has covariance
     c(x, x) + tau I. Members whose result depends on this choice take the
     keyword-only argument `include_nugget`, which has no default.
+
+    The GP can also be conditioned on noise-free values of the latent f, held
+    in a `GPConditioningSet` (see `condition_on`). `mean` and `variance` take
+    such a set as the keyword argument `given`.
 
     Shapes: inputs x have shape (m, d); an input of shape (d,) is treated as a
     single point. Every returned array has a leading output axis of length q,
@@ -680,38 +723,59 @@ class GPJaxSurrogate(Surrogate):
     # Prediction
     # -------------------------------------------------------------------------
 
-    def mean(self, x: ArrayLike) -> Array:
+    def mean(self, x: ArrayLike, *, given: GPConditioningSet | None = None) -> Array:
         r"""Posterior mean mu(x) = m(x) + A(x)^T alpha.
 
-        The nugget does not affect the mean.
+        With a conditioning set `given` (values f(u)), the mean of f(x) given
+        the design and f(u):
+
+            mu(x) + V(x)^T beta,        V(x) = L_c^{-1} c(u, x),
+
+        with L_c and beta as in `GPConditioningSet`. The nugget does not affect
+        the mean.
 
         Args:
             x: inputs, shape (m, d).
+            given: optional conditioning set.
 
         Returns:
             Array of shape (q, m).
         """
         x = self._reshape_inputs(x)
-        Linv_kXx = self.whitened_design_cross_covariance(x)
-        return self._prior_mean(x) + jnp.einsum('qnm,qn->qm', Linv_kXx, self._alpha)
+        Linv_kXx = self._whitened_design_cross_covariance(x)
+        mean = self._prior_mean(x) + jnp.einsum('qnm,qn->qm', Linv_kXx, self._alpha)
+        if given is None:
+            return mean
+        Lcinv_cux = self._whitened_conditioning_cross_covariance(given, x)          # (q, M, m)
+        return mean + jnp.einsum('qkm,qk->qm', Lcinv_cux, given.whitened_values)
 
-    def variance(self, x: ArrayLike, *, include_nugget: bool) -> Array:
+    def variance(self, x: ArrayLike, *, include_nugget: bool,
+                 given: GPConditioningSet | None = None) -> Array:
         r"""Pointwise posterior variance c(x_i, x_i) = k(x_i, x_i) - |A(x_i)|^2.
 
-        Computed for each input separately, without forming an (m, m) matrix.
-        Round-off can make the computed latent variance slightly negative; it
-        is clipped at zero.
+        With a conditioning set `given` (values f(u)), the variance of f(x_i)
+        given the design and f(u):
+
+            c(x_i, x_i) - |V(x_i)|^2,        V(x) = L_c^{-1} c(u, x),
+
+        with L_c as in `GPConditioningSet`. Computed for each input separately,
+        without forming an (m, m) matrix. Round-off can make the computed
+        latent variance slightly negative; it is clipped at zero.
 
         Args:
             x: inputs, shape (m, d).
             include_nugget: if True, add the nugget tau to the variance.
+            given: optional conditioning set.
 
         Returns:
             Array of shape (q, m).
         """
         x = self._reshape_inputs(x)
-        Linv_kXx = self.whitened_design_cross_covariance(x)
-        latent_variance = self._prior_variance(x) - jnp.sum(jnp.square(Linv_kXx), axis=1)
+        Linv_kXx = self._whitened_design_cross_covariance(x)
+        latent_variance = self.prior_variance(x) - jnp.sum(jnp.square(Linv_kXx), axis=1)
+        if given is not None:
+            Lcinv_cux = self._whitened_conditioning_cross_covariance(given, x)
+            latent_variance = latent_variance - jnp.sum(jnp.square(Lcinv_cux), axis=1)
         latent_variance = jnp.maximum(latent_variance, 0.0)
         if include_nugget:
             return latent_variance + self._nugget[:, None]
@@ -751,46 +815,25 @@ class GPJaxSurrogate(Surrogate):
         Returns:
             Array of shape (q, m1, m2).
         """
-        Linv_kXx1 = self.whitened_design_cross_covariance(x1)
-        Linv_kXx2 = self.whitened_design_cross_covariance(x2)
-        return (self.prior_cross_covariance(x1, x2)
-                - jnp.einsum('qnm,qnk->qmk', Linv_kXx1, Linv_kXx2))
-
-    def prior_cross_covariance(self, x1: ArrayLike, x2: ArrayLike) -> Array:
-        r"""Prior kernel k(x1, x2) of each output.
-
-        Args:
-            x1: inputs, shape (m1, d).
-            x2: inputs, shape (m2, d).
-
-        Returns:
-            Array of shape (q, m1, m2).
-        """
         x1 = self._reshape_inputs(x1)
         x2 = self._reshape_inputs(x2)
-        return self._gp.prior.kernel.cross_covariance(x1, x2)
+        Linv_kXx1 = self._whitened_design_cross_covariance(x1)
+        Linv_kXx2 = self._whitened_design_cross_covariance(x2)
+        return (self._prior_cross_covariance(x1, x2)
+                - jnp.einsum('qnm,qnk->qmk', Linv_kXx1, Linv_kXx2))
 
-    def whitened_design_cross_covariance(self, x: ArrayLike) -> Array:
-        r"""A(x) = L^{-1} k(X, x), the prior cross-covariance between the design
-        inputs X and x, whitened by the design factor L.
-
-        The posterior quantities are built from it:
-
-            mu(x)    = m(x) + A(x)^T alpha,
-            c(x, x') = k(x, x') - A(x)^T A(x').
-
-        A caller that needs c(u, x) for fixed inputs u and many x can compute
-        A(u) once and form c(u, x) from A(u), A(x) and `prior_cross_covariance`.
+    def prior_variance(self, x: ArrayLike) -> Array:
+        """Prior variance k(x_i, x_i) at each input.
 
         Args:
             x: inputs, shape (m, d).
 
         Returns:
-            Array of shape (q, n, m).
+            Array of shape (q, m).
         """
         x = self._reshape_inputs(x)
-        design_cross_cov = self.prior_cross_covariance(self._design.X, x)
-        return solve_triangular(self._lower_cholesky, design_cross_cov, lower=True)
+        kernel = self._gp.prior.kernel
+        return jax.vmap(lambda x_i: kernel(x_i, x_i), out_axes=1)(x)
 
     def predict(self, x: ArrayLike, *, include_nugget: bool) -> GaussianFromNumpyro:
         r"""Joint predictive distribution N(mu(x), c(x, x) [+ tau I]).
@@ -827,6 +870,9 @@ class GPJaxSurrogate(Surrogate):
         which equals the factorization of the augmented design. `self` is not
         modified.
 
+        Used only by the old RKpCN code, and to be removed with it. To condition
+        on noise-free values of the latent f, use `condition_on`.
+
         Args:
             x: new inputs, shape (k, d).
             y: new outputs, shape (k, q).
@@ -838,7 +884,7 @@ class GPJaxSurrogate(Surrogate):
         y = jnp.asarray(y).reshape(-1, self.output_dim)
         n, k = self._design.n, x.shape[0]
 
-        Linv_kXx = self.whitened_design_cross_covariance(x)               # (q, n, k)
+        Linv_kXx = self._whitened_design_cross_covariance(x)              # (q, n, k)
         schur = self.covariance(x, include_nugget=True)                   # (q, k, k)
         schur_lower_cholesky = jnp.linalg.cholesky(schur)
         residual = y.T - self.mean(x)                                     # (q, k)
@@ -853,6 +899,105 @@ class GPJaxSurrogate(Surrogate):
 
         design = self._design + Dataset(X=x, y=y)
         return self._from_lower_cholesky_factor(self._gp, design, lower_cholesky, alpha, self._nugget)
+
+    def empty_conditioning_set(self, max_points: int) -> GPConditioningSet:
+        """A conditioning set with no points and room for `max_points`.
+
+        Args:
+            max_points: M, the most points the set can hold.
+
+        Returns:
+            A `GPConditioningSet` with count 0.
+        """
+        if max_points < 1:
+            raise ValueError(f'max_points must be at least 1, got {max_points}')
+        q, n, d = self.output_dim, self._design.n, self.input_dim
+        dtype = self._lower_cholesky.dtype
+        return GPConditioningSet(
+            inputs=jnp.zeros((max_points, d), dtype=dtype),
+            lower_cholesky=jnp.broadcast_to(jnp.eye(max_points, dtype=dtype),
+                                            (q, max_points, max_points)),
+            whitened_values=jnp.zeros((q, max_points), dtype=dtype),
+            whitened_design_cross_covariance=jnp.zeros((q, n, max_points), dtype=dtype),
+            conditioned=jnp.zeros((q, max_points), dtype=bool),
+            count=jnp.zeros((), dtype=jnp.int32),
+        )
+
+    def condition_on(self,
+                     given: GPConditioningSet,
+                     x: ArrayLike,
+                     fx: ArrayLike,
+                     *,
+                     outputs_to_condition: ArrayLike | None = None) -> GPConditioningSet:
+        r"""Add the noise-free value f(x) = fx to a conditioning set.
+
+        Returns a new set; `given` is not modified. Per output conditioned on x,
+        with v = L_c^{-1} c(u, x) and s^2 = c(x, x) - |v|^2 the conditional
+        variance of f(x) given `given`, the factor and the whitened values grow
+        by
+
+            L_c  <-  [[L_c, 0], [v^T, s]],
+            beta <-  [beta; (fx - mu(x) - v^T beta) / s].
+
+        Each output in `outputs_to_condition` must have s^2 > 0 at x; a value
+        that `given` already determines cannot be added. The other outputs
+        ignore x. If no output is conditioned, or the set is full, `given` is
+        returned unchanged.
+
+        Example:
+
+            given = gp.empty_conditioning_set(max_points=50)   # no points yet
+            gp.mean(x, given=given)                            # equals gp.mean(x)
+            given = gp.condition_on(given, u1, fu1)            # a new set containing u1
+            gp.mean(x, given=given)                            # now conditioned on f(u1)
+
+        Args:
+            given: the set to extend.
+            x: the input, shape (d,).
+            fx: the latent value f(x), shape (q,).
+            outputs_to_condition: boolean, shape (q,): which outputs are
+                conditioned on f(x). Default: all outputs.
+
+        Returns:
+            The extended `GPConditioningSet`.
+        """
+        q, max_points = self.output_dim, given.max_points
+        x = jnp.asarray(x).reshape(1, self.input_dim)                        # one point
+        fx = jnp.asarray(fx).reshape(q)
+        if outputs_to_condition is None:
+            outputs_to_condition = jnp.ones(q, dtype=bool)
+        outputs_to_condition = jnp.asarray(outputs_to_condition, dtype=bool).reshape(q)
+
+        Linv_kXx = self._whitened_design_cross_covariance(x)[..., 0]        # (q, n)
+        Lcinv_cux = self._whitened_conditioning_cross_covariance(given, x)[..., 0]   # (q, M)
+        conditional_mean = self.mean(x, given=given)[:, 0]
+        conditional_variance = self.variance(x, include_nugget=False, given=given)[:, 0]
+        conditional_sd = jnp.sqrt(conditional_variance)
+        safe_sd = jnp.where(outputs_to_condition, conditional_sd, 1.0)
+        new_whitened_value = jnp.where(outputs_to_condition,
+                                       (fx - conditional_mean) / safe_sd, 0.0)
+
+        # Row `count` is unused, so Lcinv_cux is zero there and beyond.
+        row = jnp.minimum(given.count, max_points - 1)
+        unit_row = jnp.arange(max_points) == row                                 # (M,)
+        factor_row = jnp.where(outputs_to_condition[:, None],
+                               Lcinv_cux + conditional_sd[:, None] * unit_row, unit_row)
+        add = jnp.any(outputs_to_condition) & (given.count < max_points)
+
+        def write(buffer, value, axis):
+            """buffer with its slice `row` along `axis` set to value, if the point is added."""
+            index = (slice(None),) * axis + (row,)
+            return buffer.at[index].set(jnp.where(add, value, buffer[index]))
+
+        return GPConditioningSet(
+            inputs=write(given.inputs, x[0], axis=0),
+            lower_cholesky=write(given.lower_cholesky, factor_row, axis=1),
+            whitened_values=write(given.whitened_values, new_whitened_value, axis=1),
+            whitened_design_cross_covariance=write(given.whitened_design_cross_covariance,
+                                                   Linv_kXx, axis=2),
+            conditioned=write(given.conditioned, outputs_to_condition, axis=1),
+            count=given.count + add.astype(given.count.dtype),
+        )
 
     def representer_weights(self, residuals: ArrayLike) -> Array:
         r"""Solve (k(X, X) + tau I) w = r for residuals r at the design inputs.
@@ -887,10 +1032,27 @@ class GPJaxSurrogate(Surrogate):
         """Prior mean m(x), shape (q, m). (gpjax mean functions return (m, q).)"""
         return jnp.moveaxis(self._gp.prior.mean_function(x), -1, 0)
 
-    def _prior_variance(self, x: Array) -> Array:
-        """Prior variance k(x_i, x_i) at each input, shape (q, m)."""
-        kernel = self._gp.prior.kernel
-        return jax.vmap(lambda x_i: kernel(x_i, x_i), out_axes=1)(x)
+    def _prior_cross_covariance(self, x1: Array, x2: Array) -> Array:
+        """Prior kernel k(x1, x2), shape (q, m1, m2)."""
+        return self._gp.prior.kernel.cross_covariance(x1, x2)
+
+    def _whitened_design_cross_covariance(self, x: Array) -> Array:
+        r"""A(x) = L^{-1} k(X, x), shape (q, n, m), shared by the predictive members."""
+        return solve_triangular(self._lower_cholesky,
+                                self._prior_cross_covariance(self._design.X, x), lower=True)
+
+    def _whitened_conditioning_cross_covariance(self, given: GPConditioningSet,
+                                                x: Array) -> Array:
+        r"""V(x) = L_c^{-1} c(u, x) for a conditioning set, shape (q, M, m).
+
+        c(u, x) = k(u, x) - A(u)^T A(x), with A(u) stored in `given`. Rows an
+        output is not conditioned on are set to zero, so they have no effect.
+        """
+        Linv_kXx = self._whitened_design_cross_covariance(x)                 # (q, n, m)
+        cross_cov = (self._prior_cross_covariance(given.inputs, x)
+                     - jnp.einsum('qnk,qnm->qkm', given.whitened_design_cross_covariance, Linv_kXx))
+        cross_cov = jnp.where(given.conditioned[..., None], cross_cov, 0.0)
+        return solve_triangular(given.lower_cholesky, cross_cov, lower=True)
 
     def _factor_design(self) -> tuple[Array, Array]:
         r"""Factor the design covariance.
@@ -900,7 +1062,7 @@ class GPJaxSurrogate(Surrogate):
             L L^T = k(X, X) + tau I,    alpha = L^{-1} (Y - m(X)).
         """
         X = self._design.X
-        design_cov = self.prior_cross_covariance(X, X) + self._nugget[:, None, None] * jnp.eye(X.shape[0])
+        design_cov = self._prior_cross_covariance(X, X) + self._nugget[:, None, None] * jnp.eye(X.shape[0])
         lower_cholesky = jnp.linalg.cholesky(design_cov)
         residual = self._design.y.T - self._prior_mean(X)                    # (q, n)
         alpha = solve_triangular(lower_cholesky, residual[..., None], lower=True)[..., 0]
