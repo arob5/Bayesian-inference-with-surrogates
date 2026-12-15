@@ -1,6 +1,8 @@
 """Shared helpers for tests that need a small GPJaxSurrogate with fixed hyperparameters."""
 import gpjax as gpx
 import jax.numpy as jnp
+import jax.random as jr
+import numpy as np
 from gpjax import Dataset
 from gpjax.gps import Prior as GPPrior
 
@@ -23,3 +25,11 @@ def build_gp(X, Y, lengthscale, variance, mean_const, obs_sd, jitter=0.0) -> GPJ
                                           obs_stddev=jnp.asarray(obs_sd).reshape(q))
     posterior = GPPrior(mean_function=meanf, kernel=kernel) * likelihood
     return GPJaxSurrogate(posterior, Dataset(X=X, y=Y), jitter=jitter)
+
+
+def small_gp_2d() -> GPJaxSurrogate:
+    """A GP on [0, 1]^2 with q = 2 outputs, n = 10, fixed hyperparameters."""
+    X = np.asarray(jr.uniform(jr.key(0), (10, 2)))
+    Y = np.stack([np.sin(3 * X[:, 0]) + X[:, 1], np.cos(2 * X[:, 1]) * X[:, 0]], axis=1)
+    return build_gp(X, Y, lengthscale=[[0.3, 0.4], [0.5, 0.3]], variance=[1.0, 2.0],
+                    mean_const=[0.1, -0.2], obs_sd=[0.1, 0.05])

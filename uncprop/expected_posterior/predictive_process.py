@@ -1,0 +1,231 @@
+r"""
+The predictive process: a finite-rank trajectory model built from a GP at a set of nodes.
+
+Notation follows `GPJaxSurrogate`: mu and c are the latent posterior mean and
+covariance given the design, and k is the prior kernel. For nodes
+u = (u_1, ..., u_B), per output,
+
+    f_hat(x) = E[f(x) | f(u)] = mu(x) + Phi(x) z,        z ~ N(0, I_B),
+    Phi(x)   = c(x, u) L_u^{-T},        L_u L_u^T = c(u, u).
+
+This is the Nystrom approximation of the latent GP. It is exact at the nodes,
+its mean is mu, and its variance |Phi(x)|^2 = c(x, x) - Var[f(x) | f(u)] never
+exceeds c(x, x).
+
+The module also chooses the nodes: `greedy_imse_nodes` selects them from a
+candidate set by greedy integrated-variance reduction, and
+`select_predictive_process` chooses their number B.
+"""
+from __future__ import annotations
+
+from collections.abc import Sequence
+
+import jax
+import jax.numpy as jnp
+
+from uncprop.core.surrogate import GPConditioningSet, GPJaxSurrogate
+from uncprop.custom_types import Array, ArrayLike
+from uncprop.expected_posterior.trajectories import FiniteRankTrajectory
+
+
+class PredictiveProcess(FiniteRankTrajectory):
+    r"""
+    The predictive process of a GP at B nodes, as a finite-rank trajectory model.
+
+    Trajectories are f_hat = mu + Phi z (see the module docstring), with state
+    z; `init`, `evaluate` and `pcn_step` are those of `FiniteRankTrajectory`.
+
+    The factor L_u is that of a `GPConditioningSet` with inputs u, built with
+    `GPJaxSurrogate.condition_on`, and Phi(x)^T = L_u^{-1} c(u, x) is
+    `GPJaxSurrogate.whitened_conditioning_cross_covariance`. The values in the
+    set are not used: it is built with each f(u_i) equal to its conditional
+    mean.
+
+    Redundant nodes: node u_i is skipped for an output if its conditional
+    variance given the earlier nodes is at most eps k(u_i, u_i), the same rule
+    as in `JITTrajectory`. Its feature is then 0 for that output. Every node
+    kept enters the factor exactly.
+    """
+
+    def __init__(self,
+                 gp: GPJaxSurrogate,
+                 nodes: ArrayLike,
+                 conditioning_threshold: float = 1e-8):
+        """
+        Args:
+            gp: the emulator.
+            nodes: the nodes u, shape (B, d).
+            conditioning_threshold: eps in the rule for skipping redundant nodes.
+        """
+        if conditioning_threshold < 0:
+            raise ValueError('conditioning_threshold must be nonnegative, '
+                             f'got {conditioning_threshold}')
+        nodes = jnp.asarray(nodes).reshape(-1, gp.input_dim)
+        self._gp = gp
+        self._nodes = nodes
+        self._node_set = _node_conditioning_set(gp, nodes, conditioning_threshold)
+        super().__init__(mean_function=lambda x: gp.mean(x)[:, 0],
+                         feature_map=self.feature_map,
+                         output_dim=gp.output_dim,
+                         num_features=nodes.shape[0])
+
+    @property
+    def nodes(self) -> Array:
+        """The nodes u, shape (B, d)."""
+        return self._nodes
+
+    def feature_map(self, x: ArrayLike) -> Array:
+        """Phi(x) = c(x, u) L_u^{-T} for each output.
+
+        Args:
+            x: input, shape (d,).
+
+        Returns:
+            Array of shape (q, B).
+        """
+        return self._gp.whitened_conditioning_cross_covariance(x, given=self._node_set)[..., 0]
+
+    def captured_variance(self, x: ArrayLike) -> Array:
+        r"""The fraction of the latent variance the predictive process represents,
+
+            |Phi(x)|^2 / c(x, x),
+
+        clipped to [0, 1] against round-off, and 1 where c(x, x) = 0.
+
+        Args:
+            x: inputs, shape (m, d).
+
+        Returns:
+            Array of shape (q, m).
+        """
+        latent_variance = self._gp.variance(x, include_nugget=False)
+        Lcinv_cux = self._gp.whitened_conditioning_cross_covariance(x, given=self._node_set)
+        represented_variance = jnp.sum(jnp.square(Lcinv_cux), axis=1)
+        positive = latent_variance > 0
+        ratio = represented_variance / jnp.where(positive, latent_variance, 1.0)
+        return jnp.where(positive, jnp.clip(ratio, 0.0, 1.0), 1.0)
+
+
+def _node_conditioning_set(gp: GPJaxSurrogate, nodes: Array,
+                           conditioning_threshold: float) -> GPConditioningSet:
+    r"""The conditioning set of the nodes, added one at a time.
+
+    Node u_i is added for the outputs whose conditional variance given the
+    earlier nodes exceeds eps k(u_i, u_i), with f(u_i) set to its conditional
+    mean (so the set's whitened values are all 0).
+    """
+    def add_node(given, node):
+        conditional_variance = gp.variance(node, include_nugget=False, given=given)[:, 0]
+        outputs_to_condition = (conditional_variance
+                                > conditioning_threshold * gp.prior_variance(node)[:, 0])
+        conditional_mean = gp.mean(node, given=given)[:, 0]
+        new_given = gp.condition_on(given, node, conditional_mean,
+                                    outputs_to_condition=outputs_to_condition)
+        return new_given, None
+
+    given, _ = jax.lax.scan(add_node, gp.empty_conditioning_set(nodes.shape[0]), nodes)
+    return given
+
+
+def greedy_imse_nodes(gp: GPJaxSurrogate,
+                      candidates: ArrayLike,
+                      num_nodes: int,
+                      *,
+                      conditioning_threshold: float = 1e-8) -> Array:
+    r"""Choose nodes from candidates x_1, ..., x_M by greedy integrated-variance reduction.
+
+    Let R_j be the latent covariance of output j on the candidates, given the
+    nodes chosen so far, and s_j the mean latent variance of output j over the
+    candidates. Each step chooses
+
+        i* = argmax_i  sum_j (1 / s_j) sum_k R_j(x_k, x_i)^2 / R_j(x_i, x_i),
+
+    the candidate whose exact value most reduces the summed variance over all
+    candidates, then conditions on it:
+
+        R_j  <-  R_j - R_j(., x_i*) R_j(x_i*, .) / R_j(x_i*, x_i*).
+
+    A candidate contributes nothing to output j if R_j(x_i, x_i) <=
+    eps k(x_i, x_i), the rule `PredictiveProcess` uses to skip redundant nodes.
+    No candidate is chosen twice. The selection is nested: the first B indices
+    chosen for num_nodes > B are the indices chosen for num_nodes = B.
+
+    Cost O(q num_nodes M^2) and memory O(q M^2).
+
+    Args:
+        gp: the emulator.
+        candidates: shape (M, d).
+        num_nodes: the number of nodes B, at most M.
+        conditioning_threshold: eps.
+
+    Returns:
+        Indices into `candidates`, shape (num_nodes,), in the order chosen.
+    """
+    candidates = jnp.asarray(candidates).reshape(-1, gp.input_dim)
+    num_candidates = candidates.shape[0]
+    if not 1 <= num_nodes <= num_candidates:
+        raise ValueError(f'num_nodes must be between 1 and {num_candidates}, got {num_nodes}')
+
+    residual_cov = gp.covariance(candidates, include_nugget=False)             # (q, M, M)
+    threshold = conditioning_threshold * gp.prior_variance(candidates)         # (q, M)
+    output_scale = jnp.mean(jnp.diagonal(residual_cov, axis1=1, axis2=2), axis=1)
+    output_scale = jnp.where(output_scale > 0, output_scale, 1.0)              # (q,)
+
+    def choose_node(carry, _):
+        residual_cov, chosen = carry
+        residual_variance = jnp.diagonal(residual_cov, axis1=1, axis2=2)      # (q, M)
+        usable = residual_variance > threshold
+        safe_variance = jnp.where(usable, residual_variance, 1.0)
+        reduction = jnp.where(usable, jnp.sum(jnp.square(residual_cov), axis=1) / safe_variance, 0.0)
+        score = jnp.sum(reduction / output_scale[:, None], axis=0)             # (M,)
+        index = jnp.argmax(jnp.where(chosen, -jnp.inf, score))
+
+        column = jnp.where(usable[:, index, None],
+                           residual_cov[:, :, index] / jnp.sqrt(safe_variance[:, index, None]),
+                           0.0)                                                # (q, M)
+        residual_cov = residual_cov - column[:, :, None] * column[:, None, :]
+        return (residual_cov, chosen.at[index].set(True)), index
+
+    initial = (residual_cov, jnp.zeros(num_candidates, dtype=bool))
+    _, indices = jax.lax.scan(choose_node, initial, None, length=num_nodes)
+    return indices
+
+
+def select_predictive_process(gp: GPJaxSurrogate,
+                              candidates: ArrayLike,
+                              *,
+                              num_nodes_options: Sequence[int] = (50, 100),
+                              min_captured_variance: float = 0.99,
+                              conditioning_threshold: float = 1e-8) -> PredictiveProcess:
+    """The predictive process with greedy IMSE nodes and the smallest adequate B.
+
+    Nodes are chosen by `greedy_imse_nodes` on `candidates`. B is the first
+    value in `num_nodes_options` (increasing) whose mean captured variance over
+    the candidates, averaged over candidates and outputs, is at least
+    `min_captured_variance`; if none is, the largest. Because the selection is
+    nested, greedy IMSE runs once, for the largest B. The choice is made in
+    Python, so this function is not traced by `jax.jit`.
+
+    Args:
+        gp: the emulator.
+        candidates: shape (M, d).
+        num_nodes_options: increasing values of B to try, each at most M.
+        min_captured_variance: the target mean captured variance.
+        conditioning_threshold: eps, for node selection and for skipping
+            redundant nodes.
+
+    Returns:
+        The chosen `PredictiveProcess`.
+    """
+    num_nodes_options = tuple(num_nodes_options)
+    if not num_nodes_options or list(num_nodes_options) != sorted(set(num_nodes_options)):
+        raise ValueError(f'num_nodes_options must be strictly increasing, got {num_nodes_options}')
+    candidates = jnp.asarray(candidates).reshape(-1, gp.input_dim)
+    indices = greedy_imse_nodes(gp, candidates, num_nodes_options[-1],
+                                conditioning_threshold=conditioning_threshold)
+    for num_nodes in num_nodes_options:
+        predictive_process = PredictiveProcess(gp, candidates[indices[:num_nodes]],
+                                               conditioning_threshold=conditioning_threshold)
+        if jnp.mean(predictive_process.captured_variance(candidates)) >= min_captured_variance:
+            break
+    return predictive_process
