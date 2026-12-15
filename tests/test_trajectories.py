@@ -94,7 +94,7 @@ def feature_map(x):
 
 @pytest.fixture
 def finite_rank():
-    return FiniteRankTrajectory(mean_function, feature_map, output_dim=2, rank=3)
+    return FiniteRankTrajectory(mean_function, feature_map, output_dim=2, num_features=3)
 
 
 def test_finite_rank_evaluate(finite_rank, points):
@@ -254,7 +254,7 @@ def test_independent_marginals_queries_are_independent(gp, points):
 @pytest.fixture(params=['finite_rank', 'jit', 'marginals'])
 def model(request, gp):
     if request.param == 'finite_rank':
-        return FiniteRankTrajectory(mean_function, feature_map, output_dim=2, rank=3)
+        return FiniteRankTrajectory(mean_function, feature_map, output_dim=2, num_features=3)
     if request.param == 'jit':
         return JITTrajectory(gp, max_conditioning_points=5)
     return IndependentMarginals(gp, include_nugget=True)

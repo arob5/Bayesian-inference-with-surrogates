@@ -102,31 +102,31 @@ class FiniteRankTrajectory:
                  mean_function: Callable[[Array], Array],
                  feature_map: Callable[[Array], Array],
                  output_dim: int,
-                 rank: int):
+                 num_features: int):
         """
         Args:
             mean_function: maps x of shape (d,) to m(x) of shape (q,).
             feature_map: maps x of shape (d,) to Phi(x) of shape (q, B).
             output_dim: the number of outputs q.
-            rank: the number of features B.
+            num_features: the number of features B.
         """
         self._mean_function = mean_function
         self._feature_map = feature_map
         self._output_dim = output_dim
-        self._rank = rank
+        self._num_features = num_features
 
     @property
     def output_dim(self) -> int:
         return self._output_dim
 
     @property
-    def rank(self) -> int:
+    def num_features(self) -> int:
         """The number of features B."""
-        return self._rank
+        return self._num_features
 
     def init(self, key: PRNGKey) -> FiniteRankState:
         """A fresh trajectory: z ~ N(0, I), shape (q, B)."""
-        return FiniteRankState(z=jr.normal(key, (self._output_dim, self._rank)))
+        return FiniteRankState(z=jr.normal(key, (self._output_dim, self._num_features)))
 
     def evaluate(self, key: PRNGKey, state: FiniteRankState,
                  x: ArrayLike) -> tuple[FiniteRankState, Array]:
