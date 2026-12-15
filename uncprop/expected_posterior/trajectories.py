@@ -95,8 +95,7 @@ class FiniteRankTrajectory:
         f(x) = m(x) + Phi(x)^T z,        z ~ N(0, I_B),
 
     with a mean function m and a feature map Phi(x) in R^B. The state is z;
-    evaluating f does not change it. In the paper m is the latent posterior
-    mean and Phi comes from the predictive process.
+    evaluating f does not change it.
     """
 
     def __init__(self,
