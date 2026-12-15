@@ -1,7 +1,7 @@
 """
 Tests for GPJaxSurrogate.
 
-1. Mean and covariances match a dense NumPy computation.
+1. Mean, covariances and prior variance match a dense NumPy computation.
 2. Predictions and EUP log densities match the previous implementation
    (fixture from commit dde2b04, see tests/fixtures/make_gp_surrogate_fixtures.py).
 3. Internal consistency of variance, covariance and cross_covariance.
@@ -11,20 +11,19 @@ Tests for GPJaxSurrogate.
 7. An ill-conditioned VSEM case whose old EUP was NaN gives finite values.
 8. jax.jit gives the eager values.
 9. Members whose result depends on the nugget require `include_nugget`.
+10. Conditioning sets: mean and variance given noise-free latent values match
+    dense Gaussian conditioning.
 """
 from jax import config
 config.update('jax_enable_x64', True)
 
 from pathlib import Path
 
-import gpjax as gpx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
 import pytest
-from gpjax import Dataset
-from gpjax.gps import Prior as GPPrior
 
 from uncprop.core.surrogate import (
     GPJaxSurrogate,
@@ -33,7 +32,8 @@ from uncprop.core.surrogate import (
     FwdModelGaussianSurrogate,
 )
 from uncprop.models.frequency.inverse_problem import generate_frequency_inv_prob_rep
-from uncprop.utils.gpjax_multioutput import BatchedRBF
+
+from gp_helpers import build_gp
 
 FIXTURES = Path(__file__).parent / 'fixtures'
 RTOL = 1e-9
@@ -42,23 +42,6 @@ RTOL = 1e-9
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-
-def build_gp(X, Y, lengthscale, variance, mean_const, obs_sd, jitter=0.0) -> GPJaxSurrogate:
-    """GPJaxSurrogate with an RBF kernel and constant mean per output, fixed hyperparameters.
-
-    Shapes: X (n, d), Y (n, q), lengthscale (q, d), variance, mean_const, obs_sd (q,).
-    """
-    X, Y = jnp.asarray(X), jnp.asarray(Y)
-    q, d = Y.shape[1], X.shape[1]
-    kernel = BatchedRBF(batch_dim=q, input_dim=d,
-                        lengthscale=jnp.asarray(lengthscale).reshape(q, d),
-                        variance=jnp.asarray(variance).reshape(q))
-    meanf = gpx.mean_functions.Constant(gpx.parameters.Real(value=jnp.asarray(mean_const).reshape(q)))
-    likelihood = gpx.likelihoods.Gaussian(num_datapoints=X.shape[0],
-                                          obs_stddev=jnp.asarray(obs_sd).reshape(q))
-    posterior = GPPrior(mean_function=meanf, kernel=kernel) * likelihood
-    return GPJaxSurrogate(posterior, Dataset(X=X, y=Y), jitter=jitter)
-
 
 def assert_close(actual, expected, rtol=RTOL):
     """max |actual - expected| <= rtol * max |expected|."""
@@ -174,6 +157,13 @@ def test_matches_dense_computation(synthetic):
     assert_close(gp.cross_covariance(x1, x2), cross_cov)
 
 
+def test_prior_variance(synthetic):
+    gp, params, x1, _ = synthetic
+    expected = [np.diag(rbf(x1, x1, params['lengthscale'][j], params['variance'][j]))
+                for j in range(params['Y'].shape[1])]
+    assert_close(gp.prior_variance(x1), np.stack(expected))
+
+
 def test_output_shapes(synthetic):
     gp, params, x1, x2 = synthetic
     q, m = params['Y'].shape[1], x1.shape[0]
@@ -181,6 +171,7 @@ def test_output_shapes(synthetic):
     assert gp.variance(x1, include_nugget=True).shape == (q, m)
     assert gp.covariance(x1, include_nugget=True).shape == (q, m, m)
     assert gp.cross_covariance(x1, x2).shape == (q, m, x2.shape[0])
+    assert gp.prior_variance(x1).shape == (q, m)
     assert gp.mean(x1[0]).shape == (q, 1)          # a single input of shape (d,)
 
     pred = gp.predict(x1, include_nugget=True)
@@ -361,3 +352,113 @@ def test_log_density_surrogate_requires_one_output(synthetic):
     if gp.output_dim > 1:
         with pytest.raises(ValueError):
             LogDensGPSurrogate(log_dens=gp)
+
+
+# ---------------------------------------------------------------------------
+# 10. Conditioning sets
+# ---------------------------------------------------------------------------
+
+def conditioned_set(gp, u, fu, max_points, outputs_to_condition=None):
+    """The set built by conditioning on (u_i, fu_i) in turn. u (k, d), fu (k, q)."""
+    given = gp.empty_conditioning_set(max_points)
+    for u_i, fu_i in zip(u, fu):
+        given = gp.condition_on(given, u_i, fu_i, outputs_to_condition=outputs_to_condition)
+    return given
+
+
+def dense_conditional(params, x, u, fu):
+    """Mean and variance of f(x) given the design and the noise-free values fu at u.
+
+    Gaussian conditioning of the latent posterior: with C = c(u, u),
+    mean = mu(x) + c(x, u) C^{-1} (fu - mu(u)) and var = c(x, x) - c(x, u) C^{-1} c(u, x).
+    """
+    joint = np.vstack([x, u])
+    mean, cov = dense_posterior(params, joint, joint)
+    m = x.shape[0]
+    means, variances = [], []
+    for j in range(cov.shape[0]):
+        c_xu, c_uu = cov[j, :m, m:], cov[j, m:, m:]
+        weights = np.linalg.solve(c_uu, c_xu.T).T
+        means.append(mean[j, :m] + weights @ (fu[:, j] - mean[j, m:]))
+        variances.append(np.diag(cov[j, :m, :m] - weights @ c_xu.T))
+    return np.stack(means), np.stack(variances)
+
+
+@pytest.fixture
+def conditioning_points(synthetic):
+    """Three points u and latent values fu = mu(u) + an offset, shape (3, q)."""
+    gp, params, _, _ = synthetic
+    u = np.asarray(jr.uniform(jr.key(5), (3, 2)))
+    fu = np.asarray(gp.mean(u)).T + np.array([0.3, -0.2, 0.5])[:, None]
+    return u, fu
+
+
+def test_empty_set_matches_unconditioned(synthetic):
+    gp, _, x1, _ = synthetic
+    given = gp.empty_conditioning_set(4)
+    assert given.max_points == 4 and int(given.count) == 0
+    assert_close(gp.mean(x1, given=given), gp.mean(x1), rtol=1e-14)
+    assert_close(gp.variance(x1, include_nugget=True, given=given),
+                 gp.variance(x1, include_nugget=True), rtol=1e-14)
+
+
+def test_conditioning_matches_dense(synthetic, conditioning_points):
+    gp, params, x1, _ = synthetic
+    u, fu = conditioning_points
+    given = conditioned_set(gp, u, fu, max_points=5)
+    mean, variance = dense_conditional(params, x1, u, fu)
+    assert int(given.count) == 3
+    assert_close(gp.mean(x1, given=given), mean, rtol=1e-8)
+    assert_close(gp.variance(x1, include_nugget=False, given=given), variance, rtol=1e-8)
+    assert_close(gp.variance(x1, include_nugget=True, given=given),
+                 variance + params['nugget'][:, None], rtol=1e-8)
+
+
+def test_conditioning_interpolates(synthetic, conditioning_points):
+    gp, params, _, _ = synthetic
+    u, fu = conditioning_points
+    given = conditioned_set(gp, u, fu, max_points=3)
+    assert_close(gp.mean(u, given=given), fu.T, rtol=1e-8)
+    latent_variance = gp.variance(u, include_nugget=False, given=given)
+    assert float(jnp.max(latent_variance)) <= 1e-8 * float(np.max(params['variance']))
+
+
+def test_outputs_not_conditioned_are_unchanged(synthetic, conditioning_points):
+    gp, params, x1, _ = synthetic
+    u, fu = conditioning_points
+    q = params['Y'].shape[1]
+    outputs_to_condition = np.arange(q) % 2 == 0
+    given = conditioned_set(gp, u, fu, max_points=3, outputs_to_condition=outputs_to_condition)
+    mean, variance = dense_conditional(params, x1, u, fu)
+    for j in range(q):
+        expected_mean = mean[j] if outputs_to_condition[j] else gp.mean(x1)[j]
+        expected_variance = (variance[j] if outputs_to_condition[j]
+                             else gp.variance(x1, include_nugget=False)[j])
+        assert_close(gp.mean(x1, given=given)[j], expected_mean, rtol=1e-8)
+        assert_close(gp.variance(x1, include_nugget=False, given=given)[j], expected_variance,
+                     rtol=1e-8)
+
+
+def test_condition_on_leaves_set_unchanged_when_full_or_nothing_conditioned(
+        synthetic, conditioning_points):
+    gp, params, _, _ = synthetic
+    u, fu = conditioning_points
+    q = params['Y'].shape[1]
+    full = conditioned_set(gp, u[:2], fu[:2], max_points=2)
+    unchanged = [gp.condition_on(full, u[2], fu[2]),
+                 gp.condition_on(full, u[2], fu[2], outputs_to_condition=np.zeros(q, dtype=bool))]
+    for result in unchanged:
+        for new_field, old_field in zip(result, full):
+            np.testing.assert_array_equal(new_field, old_field)
+
+
+def test_condition_on_jit_matches_eager(synthetic, conditioning_points):
+    gp, _, x1, _ = synthetic
+    u, fu = conditioning_points
+    given = gp.empty_conditioning_set(3)
+    eager = gp.condition_on(given, u[0], fu[0])
+    compiled = jax.jit(gp.condition_on)(given, u[0], fu[0])
+    for compiled_field, eager_field in zip(compiled, eager):
+        np.testing.assert_allclose(compiled_field, eager_field, rtol=1e-12, atol=1e-14)
+    assert_close(jax.jit(lambda x, g: gp.mean(x, given=g))(x1, eager),
+                 gp.mean(x1, given=eager), rtol=1e-12)
