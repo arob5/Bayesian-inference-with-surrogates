@@ -1,7 +1,8 @@
 """
 Tests for GPJaxSurrogate.
 
-1. Mean and covariances match a dense NumPy computation.
+1. Mean and covariances, and the two pieces of the latent cross-covariance,
+   match a dense NumPy computation.
 2. Predictions and EUP log densities match the previous implementation
    (fixture from commit dde2b04, see tests/fixtures/make_gp_surrogate_fixtures.py).
 3. Internal consistency of variance, covariance and cross_covariance.
@@ -17,14 +18,11 @@ config.update('jax_enable_x64', True)
 
 from pathlib import Path
 
-import gpjax as gpx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
 import pytest
-from gpjax import Dataset
-from gpjax.gps import Prior as GPPrior
 
 from uncprop.core.surrogate import (
     GPJaxSurrogate,
@@ -33,7 +31,8 @@ from uncprop.core.surrogate import (
     FwdModelGaussianSurrogate,
 )
 from uncprop.models.frequency.inverse_problem import generate_frequency_inv_prob_rep
-from uncprop.utils.gpjax_multioutput import BatchedRBF
+
+from gp_helpers import build_gp
 
 FIXTURES = Path(__file__).parent / 'fixtures'
 RTOL = 1e-9
@@ -42,23 +41,6 @@ RTOL = 1e-9
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-
-def build_gp(X, Y, lengthscale, variance, mean_const, obs_sd, jitter=0.0) -> GPJaxSurrogate:
-    """GPJaxSurrogate with an RBF kernel and constant mean per output, fixed hyperparameters.
-
-    Shapes: X (n, d), Y (n, q), lengthscale (q, d), variance, mean_const, obs_sd (q,).
-    """
-    X, Y = jnp.asarray(X), jnp.asarray(Y)
-    q, d = Y.shape[1], X.shape[1]
-    kernel = BatchedRBF(batch_dim=q, input_dim=d,
-                        lengthscale=jnp.asarray(lengthscale).reshape(q, d),
-                        variance=jnp.asarray(variance).reshape(q))
-    meanf = gpx.mean_functions.Constant(gpx.parameters.Real(value=jnp.asarray(mean_const).reshape(q)))
-    likelihood = gpx.likelihoods.Gaussian(num_datapoints=X.shape[0],
-                                          obs_stddev=jnp.asarray(obs_sd).reshape(q))
-    posterior = GPPrior(mean_function=meanf, kernel=kernel) * likelihood
-    return GPJaxSurrogate(posterior, Dataset(X=X, y=Y), jitter=jitter)
-
 
 def assert_close(actual, expected, rtol=RTOL):
     """max |actual - expected| <= rtol * max |expected|."""
@@ -174,6 +156,25 @@ def test_matches_dense_computation(synthetic):
     assert_close(gp.cross_covariance(x1, x2), cross_cov)
 
 
+def test_cross_covariance_pieces_match_dense(synthetic):
+    """k(x1, x2) and A(x1)^T A(x2) = k(x1, X) (k(X, X) + tau I)^{-1} k(X, x2)."""
+    gp, params, x1, x2 = synthetic
+    X = params['X']
+    prior_covs, explained_covs = [], []
+    for j in range(params['Y'].shape[1]):
+        ell, var = params['lengthscale'][j], params['variance'][j]
+        system = rbf(X, X, ell, var) + params['nugget'][j] * np.eye(X.shape[0])
+        prior_covs.append(rbf(x1, x2, ell, var))
+        explained_covs.append(rbf(x1, X, ell, var) @ np.linalg.solve(system, rbf(X, x2, ell, var)))
+
+    whitened_1 = gp.whitened_design_cross_covariance(x1)
+    whitened_2 = gp.whitened_design_cross_covariance(x2)
+    explained = jnp.einsum('qnm,qnk->qmk', whitened_1, whitened_2)
+    assert_close(gp.prior_cross_covariance(x1, x2), np.stack(prior_covs))
+    assert_close(explained, np.stack(explained_covs))
+    assert_close(gp.cross_covariance(x1, x2), gp.prior_cross_covariance(x1, x2) - explained)
+
+
 def test_output_shapes(synthetic):
     gp, params, x1, x2 = synthetic
     q, m = params['Y'].shape[1], x1.shape[0]
@@ -181,6 +182,8 @@ def test_output_shapes(synthetic):
     assert gp.variance(x1, include_nugget=True).shape == (q, m)
     assert gp.covariance(x1, include_nugget=True).shape == (q, m, m)
     assert gp.cross_covariance(x1, x2).shape == (q, m, x2.shape[0])
+    assert gp.prior_cross_covariance(x1, x2).shape == (q, m, x2.shape[0])
+    assert gp.whitened_design_cross_covariance(x1).shape == (q, params['X'].shape[0], m)
     assert gp.mean(x1[0]).shape == (q, 1)          # a single input of shape (d,)
 
     pred = gp.predict(x1, include_nugget=True)

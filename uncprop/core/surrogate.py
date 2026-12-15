@@ -692,7 +692,8 @@ class GPJaxSurrogate(Surrogate):
             Array of shape (q, m).
         """
         x = self._reshape_inputs(x)
-        return self._prior_mean(x) + jnp.einsum('qnm,qn->qm', self._whiten(x), self._alpha)
+        whitened = self.whitened_design_cross_covariance(x)
+        return self._prior_mean(x) + jnp.einsum('qnm,qn->qm', whitened, self._alpha)
 
     def variance(self, x: ArrayLike, *, include_nugget: bool) -> Array:
         r"""Pointwise posterior variance c(x_i, x_i) = k(x_i, x_i) - |A(x_i)|^2.
@@ -709,7 +710,8 @@ class GPJaxSurrogate(Surrogate):
             Array of shape (q, m).
         """
         x = self._reshape_inputs(x)
-        latent_variance = self._prior_variance(x) - jnp.sum(jnp.square(self._whiten(x)), axis=1)
+        whitened = self.whitened_design_cross_covariance(x)
+        latent_variance = self._prior_variance(x) - jnp.sum(jnp.square(whitened), axis=1)
         latent_variance = jnp.maximum(latent_variance, 0.0)
         if include_nugget:
             return latent_variance + self._nugget[:, None]
@@ -749,11 +751,46 @@ class GPJaxSurrogate(Surrogate):
         Returns:
             Array of shape (q, m1, m2).
         """
+        whitened_1 = self.whitened_design_cross_covariance(x1)
+        whitened_2 = self.whitened_design_cross_covariance(x2)
+        return (self.prior_cross_covariance(x1, x2)
+                - jnp.einsum('qnm,qnk->qmk', whitened_1, whitened_2))
+
+    def prior_cross_covariance(self, x1: ArrayLike, x2: ArrayLike) -> Array:
+        r"""Prior kernel k(x1, x2) of each output.
+
+        Args:
+            x1: inputs, shape (m1, d).
+            x2: inputs, shape (m2, d).
+
+        Returns:
+            Array of shape (q, m1, m2).
+        """
         x1 = self._reshape_inputs(x1)
         x2 = self._reshape_inputs(x2)
-        whitened_1 = self._whiten(x1)
-        whitened_2 = self._whiten(x2)
-        return self._prior_cov(x1, x2) - jnp.einsum('qnm,qnk->qmk', whitened_1, whitened_2)
+        return self._gp.prior.kernel.cross_covariance(x1, x2)
+
+    def whitened_design_cross_covariance(self, x: ArrayLike) -> Array:
+        r"""A(x) = L^{-1} k(X, x), the prior cross-covariance between the design
+        inputs X and x, whitened by the design factor L.
+
+        The posterior quantities are built from it:
+
+            mu(x)    = m(x) + A(x)^T alpha,
+            c(x, x') = k(x, x') - A(x)^T A(x').
+
+        A caller that needs c(u, x) for fixed inputs u and many x can compute
+        A(u) once and form c(u, x) from A(u), A(x) and `prior_cross_covariance`.
+
+        Args:
+            x: inputs, shape (m, d).
+
+        Returns:
+            Array of shape (q, n, m).
+        """
+        x = self._reshape_inputs(x)
+        design_cross_cov = self.prior_cross_covariance(self._design.X, x)
+        return solve_triangular(self._lower_cholesky, design_cross_cov, lower=True)
 
     def predict(self, x: ArrayLike, *, include_nugget: bool) -> GaussianFromNumpyro:
         r"""Joint predictive distribution N(mu(x), c(x, x) [+ tau I]).
@@ -801,7 +838,7 @@ class GPJaxSurrogate(Surrogate):
         y = jnp.asarray(y).reshape(-1, self.output_dim)
         n, k = self._design.n, x.shape[0]
 
-        whitened = self._whiten(x)                                        # (q, n, k)
+        whitened = self.whitened_design_cross_covariance(x)               # (q, n, k)
         schur = self.covariance(x, include_nugget=True)                   # (q, k, k)
         schur_lower_cholesky = jnp.linalg.cholesky(schur)
         residual = y.T - self.mean(x)                                     # (q, k)
@@ -850,18 +887,10 @@ class GPJaxSurrogate(Surrogate):
         """Prior mean m(x), shape (q, m). (gpjax mean functions return (m, q).)"""
         return jnp.moveaxis(self._gp.prior.mean_function(x), -1, 0)
 
-    def _prior_cov(self, x1: Array, x2: Array) -> Array:
-        """Prior kernel k(x1, x2), shape (q, m1, m2)."""
-        return self._gp.prior.kernel.cross_covariance(x1, x2)
-
     def _prior_variance(self, x: Array) -> Array:
         """Prior variance k(x_i, x_i) at each input, shape (q, m)."""
         kernel = self._gp.prior.kernel
         return jax.vmap(lambda x_i: kernel(x_i, x_i), out_axes=1)(x)
-
-    def _whiten(self, x: Array) -> Array:
-        r"""A(x) = L^{-1} k(X, x), shape (q, n, m)."""
-        return solve_triangular(self._lower_cholesky, self._prior_cov(self._design.X, x), lower=True)
 
     def _factor_design(self) -> tuple[Array, Array]:
         r"""Factor the design covariance.
@@ -871,7 +900,7 @@ class GPJaxSurrogate(Surrogate):
             L L^T = k(X, X) + tau I,    alpha = L^{-1} (Y - m(X)).
         """
         X = self._design.X
-        design_cov = self._prior_cov(X, X) + self._nugget[:, None, None] * jnp.eye(X.shape[0])
+        design_cov = self.prior_cross_covariance(X, X) + self._nugget[:, None, None] * jnp.eye(X.shape[0])
         lower_cholesky = jnp.linalg.cholesky(design_cov)
         residual = self._design.y.T - self._prior_mean(X)                    # (q, n)
         alpha = solve_triangular(lower_cholesky, residual[..., None], lower=True)[..., 0]
