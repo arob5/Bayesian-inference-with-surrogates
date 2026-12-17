@@ -22,11 +22,6 @@ from collections.abc import Sequence, Callable, Mapping
 from jax.scipy.special import logsumexp
 from jax.lax import cumlogsumexp
 
-from ott.geometry import grid as ott_grid
-from ott.geometry import pointcloud as ott_pointcloud
-from ott.solvers.linear import sinkhorn
-from ott.problems.linear import linear_problem
-
 from uncprop.custom_types import Array, ArrayLike, PRNGKey
 from uncprop.core.inverse_problem import Distribution
 from uncprop.utils.plot import smart_subplots
@@ -316,52 +311,6 @@ class DensityComparisonGrid:
 
         return self.grid.plot(z=plot_vals, titles=dist_names, points=points, ax=ax, **kwargs)
 
-    def calc_wasserstein2(self, dist_name1, dist_name2, epsilon=None,
-                          min_prob=1e-30, **kwargs):
-        """Discrete approximation of 2-Wasserstein using Sinkhorn.
-
-        Uses a PointCloud geometry with coordinates normalized to [0, 1]
-        per dimension for numerical stability. Probability vectors are
-        clamped to remove near-zero entries (which cause Sinkhorn to
-        diverge) and renormalized.
-
-        Args:
-            dist_name1, dist_name2: names of distributions to compare
-            epsilon: Sinkhorn regularization (None = auto)
-            min_prob: probabilities below this are set to zero
-            **kwargs: forwarded to Sinkhorn solver
-
-        Returns:
-            Scalar W2 distance (in normalized coordinate space)
-        """
-        densities = self.log_dens_norm_grid
-
-        def _clamp_and_renorm(p):
-            p = jnp.where(p < min_prob, 0.0, p)
-            return p / p.sum()
-
-        p_dist = _clamp_and_renorm(jnp.exp(densities[dist_name1]))
-        q_dist = _clamp_and_renorm(jnp.exp(densities[dist_name2]))
-
-        # Normalize grid coordinates to [0, 1] per dimension for stability
-        pts = jnp.array(self.grid.flat_grid)
-        scale = self.grid.high - self.grid.low
-        scale = jnp.where(scale > 0, scale, 1.0)
-        pts_norm = (pts - self.grid.low) / scale
-
-        geom = ott_pointcloud.PointCloud(pts_norm, pts_norm, epsilon=epsilon)
-        prob = linear_problem.LinearProblem(geom, a=p_dist, b=q_dist)
-
-        solver = sinkhorn.Sinkhorn(**kwargs)
-        out = solver(prob)
-
-        if not out.converged:
-            import warnings
-            warnings.warn(f'Sinkhorn did not converge for {dist_name1} vs {dist_name2}')
-
-        return jnp.sqrt(out.reg_ot_cost)
-    
-
     def sample_from_grid(self, key: PRNGKey, dist_name: str, num_samples: int):
 
         probs = jnp.exp(self.log_dens_norm_grid[dist_name])
@@ -379,7 +328,7 @@ class DensityComparisonGrid:
                         bw_method=None):
         """Add a distribution to the grid by fitting a KDE to MCMC samples.
 
-        This converts sample-based representations (e.g., RKPCN output) into
+        This converts sample-based representations (e.g., MCMC output) into
         grid-based log-densities, enabling grid-based W2 comparison with
         distributions that have analytical grid densities (exact, mean, eup, ep).
 
@@ -388,7 +337,7 @@ class DensityComparisonGrid:
         be specified via ``bw_method``.
 
         Args:
-            name: identifier for this distribution (e.g., 'rkpcn99')
+            name: identifier for this distribution (e.g., 'mcmc')
             samples: (n_samples, d) array of MCMC samples
             bw_method: bandwidth selection method passed to gaussian_kde.
                        Default (None) uses Scott's rule.

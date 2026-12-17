@@ -24,14 +24,13 @@ from numpyro.distributions import LogNormal
 from jax.scipy.stats import norm
 
 from uncprop.custom_types import Array, PRNGKey
-from uncprop.utils.grid import Grid, DensityComparisonGrid, normalize_density_over_grid
+from uncprop.utils.grid import Grid, DensityComparisonGrid, estimate_ep_grid, normalize_density_over_grid
 from uncprop.core.inverse_problem import Prior, Posterior
 from uncprop.core.distribution import Distribution, DistributionFromDensity
 from uncprop.utils.gpjax_models import construct_gp
 from uncprop.utils.distribution import _gaussian_log_density_tril, clipped_gaussian_mean
 from uncprop.utils.other import _numpy_rng_seed_from_jax_key
 from uncprop.utils.gpjax_multioutput import BatchedRBF
-from uncprop.models.vsem.surrogate import _estimate_ep_grid
 
 from uncprop.core.surrogate import (
     SurrogateDistribution,
@@ -202,7 +201,7 @@ class FwdModelGaussianSurrogateGrid(FwdModelGaussianSurrogate):
 
         def log_dens(x):
             log_post_samp = self.sample_lpost(key, x, n=n_mc)
-            return _estimate_ep_grid(log_post_samp, cell_area=cell_area)
+            return estimate_ep_grid(log_post_samp, cell_area=cell_area)
 
         return DistributionFromDensity(log_dens=log_dens, dim=input_dim)
 
@@ -309,7 +308,7 @@ class LogDensGPSurrogateGrid(LogDensGPSurrogate):
 
             def log_dens(x):
                 log_post_samp = self.sample_surrogate_pred(key, x, n=n_mc, include_nugget=True) # (n_mc, n_x)
-                return _estimate_ep_grid(log_post_samp, cell_area=cell_area)
+                return estimate_ep_grid(log_post_samp, cell_area=cell_area)
 
             return DistributionFromDensity(log_dens=log_dens, dim=input_dim)
     
@@ -360,7 +359,7 @@ class LogDensClippedGPSurrogateGrid(LogDensClippedGPSurrogate):
 
             def log_dens(x):
                 log_post_samp = self.sample_lpost(key, x, n=n_mc) # (n_mc, n_x)
-                return _estimate_ep_grid(log_post_samp, cell_area=cell_area)
+                return estimate_ep_grid(log_post_samp, cell_area=cell_area)
 
             return DistributionFromDensity(log_dens=log_dens, dim=input_dim)
     

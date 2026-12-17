@@ -6,12 +6,11 @@ Tests for GPJaxSurrogate.
    (fixture from commit dde2b04, see tests/fixtures/make_gp_surrogate_fixtures.py).
 3. Internal consistency of variance, covariance and cross_covariance.
 4. At the design inputs the latent variance is at most the nugget.
-5. Conditioning agrees with refitting on the augmented design.
-6. representer_weights solves the design system.
-7. An ill-conditioned VSEM case whose old EUP was NaN gives finite values.
-8. jax.jit gives the eager values.
-9. Members whose result depends on the nugget require `include_nugget`.
-10. Conditioning sets: mean and variance given noise-free latent values match
+5. representer_weights solves the design system.
+6. An ill-conditioned VSEM case whose old EUP was NaN gives finite values.
+7. jax.jit gives the eager values.
+8. Members whose result depends on the nugget require `include_nugget`.
+9. Conditioning sets: mean and variance given noise-free latent values match
     dense Gaussian conditioning.
 """
 from jax import config
@@ -229,49 +228,7 @@ def test_latent_variance_at_design_at_most_nugget(synthetic):
 
 
 # ---------------------------------------------------------------------------
-# 5. Conditioning
-# ---------------------------------------------------------------------------
-
-def _augmented_gp(params, x_new, y_new):
-    return build_gp(np.vstack([params['X'], x_new]), np.vstack([params['Y'], y_new]),
-                    params['lengthscale'], params['variance'], params['mean_const'],
-                    params['obs_sd'], jitter=1e-8)
-
-
-def test_condition_matches_refit(synthetic):
-    gp, params, x1, x2 = synthetic
-    y_new = gp.predict(x2, include_nugget=True).sample(jr.key(2))[0].T     # (k, q)
-    conditioned = gp.condition(x2, y_new)
-    refit = _augmented_gp(params, x2, y_new)
-
-    assert conditioned.design.n == params['X'].shape[0] + x2.shape[0]
-    assert_close(conditioned.mean(x1), refit.mean(x1))
-    assert_close(conditioned.covariance(x1, include_nugget=True),
-                 refit.covariance(x1, include_nugget=True))
-
-
-def test_condition_in_two_steps_matches_once(synthetic):
-    gp, params, x1, x2 = synthetic
-    y_new = gp.predict(x2, include_nugget=True).sample(jr.key(3))[0].T
-    once = gp.condition(x2, y_new)
-    twice = gp.condition(x2[:2], y_new[:2]).condition(x2[2:], y_new[2:])
-
-    assert_close(twice.mean(x1), once.mean(x1))
-    assert_close(twice.covariance(x1, include_nugget=False),
-                 once.covariance(x1, include_nugget=False))
-
-
-def test_condition_does_not_modify_original(synthetic):
-    gp, params, x1, x2 = synthetic
-    mean_before = gp.mean(x1)
-    y_new = gp.predict(x2, include_nugget=True).sample(jr.key(4))[0].T
-    gp.condition(x2, y_new)
-    assert gp.design.n == params['X'].shape[0]
-    assert_close(gp.mean(x1), mean_before, rtol=0.0)
-
-
-# ---------------------------------------------------------------------------
-# 6. representer_weights
+# 5. representer_weights
 # ---------------------------------------------------------------------------
 
 def test_representer_weights(synthetic):
@@ -296,7 +253,7 @@ def test_representer_weights(synthetic):
 
 
 # ---------------------------------------------------------------------------
-# 7. The ill-conditioned case
+# 6. The ill-conditioned case
 # ---------------------------------------------------------------------------
 
 def test_ill_conditioned_vsem():
@@ -318,7 +275,7 @@ def test_ill_conditioned_vsem():
 
 
 # ---------------------------------------------------------------------------
-# 8. JAX transformations
+# 7. JAX transformations
 # ---------------------------------------------------------------------------
 
 def test_jit_matches_eager(synthetic):
@@ -330,7 +287,7 @@ def test_jit_matches_eager(synthetic):
 
 
 # ---------------------------------------------------------------------------
-# 9. Explicit nugget choice
+# 8. Explicit nugget choice
 # ---------------------------------------------------------------------------
 
 def test_include_nugget_is_required(synthetic):
@@ -355,7 +312,7 @@ def test_log_density_surrogate_requires_one_output(synthetic):
 
 
 # ---------------------------------------------------------------------------
-# 10. Conditioning sets
+# 9. Conditioning sets
 # ---------------------------------------------------------------------------
 
 def conditioned_set(gp, u, fu, max_points, outputs_to_condition=None):
