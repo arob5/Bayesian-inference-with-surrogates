@@ -6,7 +6,8 @@ Tests for uncprop/expected_posterior/predictive_process.py.
 3. The captured variance lies in [0, 1].
 4. A redundant node is skipped.
 5. Greedy IMSE matches a brute-force search, and is nested.
-6. select_predictive_process chooses the smallest adequate number of nodes.
+6. build_predictive_process chooses the smallest adequate number of nodes, with
+   the selector it is given.
 7. jax.jit and jax.vmap give the eager values, and a compiled query solves
    against each factor once.
 """
@@ -21,8 +22,8 @@ import pytest
 
 from uncprop.expected_posterior.predictive_process import (
     PredictiveProcess,
+    build_predictive_process,
     greedy_imse_nodes,
-    select_predictive_process,
 )
 from uncprop.expected_posterior.trajectories import FiniteRankState
 
@@ -125,8 +126,17 @@ def integrated_variance(cov, chosen):
     return np.array(totals)
 
 
+def candidate_indices(candidates, nodes):
+    """The index in `candidates` of each node."""
+    matches = np.all(np.asarray(nodes)[:, None, :] == np.asarray(candidates)[None, :, :], axis=-1)
+    assert np.all(matches.sum(axis=1) == 1), 'every node must be exactly one candidate'
+    return [int(i) for i in np.argmax(matches, axis=1)]
+
+
 def test_greedy_imse_matches_brute_force(gp, candidates):
-    indices = [int(i) for i in greedy_imse_nodes(gp, candidates, 3)]
+    nodes = greedy_imse_nodes(jr.key(0), gp, candidates, 3)
+    assert nodes.shape == (3, candidates.shape[1])
+    indices = candidate_indices(candidates, nodes)
     cov = np.asarray(gp.covariance(candidates, include_nugget=False))
     scale = np.mean(np.diagonal(cov, axis1=1, axis2=2), axis=1)
     for step, chosen_index in enumerate(indices):
@@ -138,35 +148,60 @@ def test_greedy_imse_matches_brute_force(gp, candidates):
 
 
 def test_greedy_imse_is_nested_without_repeats(gp, candidates):
-    ten = np.asarray(greedy_imse_nodes(gp, candidates, 10))
-    five = np.asarray(greedy_imse_nodes(gp, candidates, 5))
+    ten = greedy_imse_nodes(jr.key(0), gp, candidates, 10)
+    five = greedy_imse_nodes(jr.key(0), gp, candidates, 5)
     np.testing.assert_array_equal(ten[:5], five)
-    assert len(set(ten.tolist())) == 10
+    assert len(set(candidate_indices(candidates, ten))) == 10
     with pytest.raises(ValueError):
-        greedy_imse_nodes(gp, candidates, len(candidates) + 1)
+        greedy_imse_nodes(jr.key(0), gp, candidates, len(candidates) + 1)
 
 
 # ---------------------------------------------------------------------------
 # 6. Choosing the number of nodes
 # ---------------------------------------------------------------------------
 
-def test_select_predictive_process(gp, candidates):
-    options = (2, 5, 20)
-    indices = greedy_imse_nodes(gp, candidates, options[-1])
-    captured = [float(jnp.mean(PredictiveProcess(gp, candidates[indices[:b]])
-                               .captured_variance(candidates))) for b in options]
-    target = (captured[0] + captured[1]) / 2                         # met first by options[1]
-    chosen = select_predictive_process(gp, candidates, num_nodes_options=options,
-                                       min_captured_variance=target)
-    assert chosen.num_features == options[1]
-    np.testing.assert_array_equal(chosen.nodes, candidates[indices[:options[1]]])
+class RecordingSelector:
+    """Greedy IMSE that records the number of nodes it is asked for, and its key."""
 
-    unreachable = select_predictive_process(gp, candidates, num_nodes_options=options,
-                                            min_captured_variance=1.1)
-    assert unreachable.num_features == options[-1]
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, key, gp, candidates, num_nodes):
+        self.calls.append((key, num_nodes))
+        return greedy_imse_nodes(key, gp, candidates, num_nodes)
+
+
+def test_build_predictive_process(gp, candidates):
+    key = jr.key(6)
+    num_nodes_to_try = (2, 5, 20)
+    captured = [float(jnp.mean(PredictiveProcess(gp, greedy_imse_nodes(key, gp, candidates, b))
+                               .captured_variance(candidates))) for b in num_nodes_to_try]
+    target = (captured[0] + captured[1]) / 2                  # met first by num_nodes_to_try[1]
+
+    selector = RecordingSelector()
+    chosen = build_predictive_process(key, gp, candidates, selector,
+                                      num_nodes_to_try=num_nodes_to_try,
+                                      min_captured_variance=target)
+    assert chosen.num_features == 5
+    assert [num_nodes for _, num_nodes in selector.calls] == [2, 5]
+    assert all(bool(jnp.all(k == key)) for k, _ in selector.calls)
+    np.testing.assert_array_equal(chosen.nodes, greedy_imse_nodes(key, gp, candidates, 5))
+
+    selector = RecordingSelector()
+    unreachable = build_predictive_process(key, gp, candidates, selector,
+                                           num_nodes_to_try=num_nodes_to_try,
+                                           min_captured_variance=1.1)
+    assert unreachable.num_features == 20
+    assert [num_nodes for _, num_nodes in selector.calls] == [2, 5, 20]
 
     with pytest.raises(ValueError):
-        select_predictive_process(gp, candidates, num_nodes_options=(5, 2))
+        build_predictive_process(key, gp, candidates,
+                                 lambda key, gp, candidates, num_nodes: candidates[:1],
+                                 num_nodes_to_try=(2,))
+    for bad in [(5, 2), (2, 2), ()]:
+        with pytest.raises(ValueError):
+            build_predictive_process(key, gp, candidates, greedy_imse_nodes,
+                                     num_nodes_to_try=bad)
 
 
 # ---------------------------------------------------------------------------
