@@ -38,3 +38,7 @@ docs = [
 where = ["."]
 include = ["uncprop*",]
 exclude = ["tests*", "docs*", "papers*", "experiments*", "output*", "scripts*",]
+
+[tool.pytest.ini_options]
+# shared test helpers (tests/gp_helpers.py) are importable from every test directory
+pythonpath = ["tests"]

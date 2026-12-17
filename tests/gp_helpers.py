@@ -6,8 +6,8 @@ import numpy as np
 from gpjax import Dataset
 from gpjax.gps import Prior as GPPrior
 
-from uncprop.core.surrogate import GPJaxSurrogate
-from uncprop.utils.gpjax_multioutput import BatchedRBF
+from uncprop.methods.emulator.gaussian_process.gp import GPJaxSurrogate
+from uncprop.methods.emulator.gaussian_process.covariance_functions import BatchedRBF
 
 
 def build_gp(X, Y, lengthscale, variance, mean_const, obs_sd, jitter=0.0) -> GPJaxSurrogate:

@@ -31,11 +31,14 @@ import numpy as np
 import jax.numpy as jnp
 import jax.random as jr
 
-from uncprop.models.frequency.inverse_problem import generate_frequency_inv_prob_rep
-from uncprop.models.frequency.surrogate import construct_frequency_design, fit_frequency_surrogate
-from uncprop.models.vsem.inverse_problem import generate_vsem_inv_prob_rep
-from uncprop.models.vsem.surrogate import fit_vsem_surrogate
-from uncprop.utils.grid import Grid
+from uncprop.problems.angular_frequency.inverse_problem import generate_frequency_inv_prob_rep
+from uncprop.problems.angular_frequency.emulator import (
+    construct_frequency_design,
+    fit_frequency_surrogate,
+)
+from uncprop.problems.ecosystem_model.inverse_problem import generate_vsem_inv_prob_rep
+from uncprop.problems.ecosystem_model.emulator import fit_vsem_surrogate
+from uncprop.methods.probability.grid import Grid
 
 out_dir = Path(sys.argv[1])
 commit = sys.argv[2]
