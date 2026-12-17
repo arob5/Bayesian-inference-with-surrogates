@@ -16,16 +16,16 @@ from numpyro.distributions import (
 from uncprop.utils.types import Array, ArrayLike
 from uncprop.methods.emulator.gaussian_process.covariance_functions import BatchedStationaryKernel
 from uncprop.methods.probability.distribution import GaussianFromNumpyro
-from uncprop.methods.emulator.emulator import Surrogate
+from uncprop.methods.emulator.emulator import Emulator
 
 
 class GPConditioningSet(NamedTuple):
-    r"""Noise-free values of the latent f at a set of points, for conditioning a `GPJaxSurrogate`.
+    r"""Noise-free values of the latent f at a set of points, for conditioning a `GPEmulator`.
 
-    Built by `GPJaxSurrogate.empty_conditioning_set` and extended by
-    `GPJaxSurrogate.condition_on`. A set is never modified in place.
+    Built by `GPEmulator.empty_conditioning_set` and extended by
+    `GPEmulator.condition_on`. A set is never modified in place.
 
-    Notation follows `GPJaxSurrogate`: mu and c are the latent posterior mean
+    Notation follows `GPEmulator`: mu and c are the latent posterior mean
     and covariance given the design, and A(x) = L^{-1} k(X, x). Per output, with
     u the points the output is conditioned on,
 
@@ -58,9 +58,9 @@ class GPConditioningSet(NamedTuple):
         return self.inputs.shape[-2]
 
 
-class GPJaxSurrogate(Surrogate):
+class GPEmulator(Emulator):
     r"""
-    A Gaussian process surrogate for a function f: R^d -> R^q, wrapping a fitted
+    A Gaussian process emulator of a function f: R^d -> R^q, wrapping a fitted
     gpjax conjugate posterior. The q outputs are independent GPs, each with its
     own hyperparameters.
 

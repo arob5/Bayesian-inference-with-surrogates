@@ -1,5 +1,5 @@
 """
-Surrogates for the frequency-estimation experiment.
+Emulators for the frequency-estimation experiment.
 
 Three emulators are fit to the SAME design inputs {theta_n} in each replicate:
 
@@ -29,7 +29,7 @@ from uncprop.utils.types import Array, ArrayLike, PRNGKey
 from uncprop.methods.probability.inverse_problem import Posterior
 from uncprop.methods.emulator.gaussian_process.fitting import construct_gp, train_gp_hyperpars
 from uncprop.methods.emulator.gaussian_process.covariance_functions import BatchedRBF
-from uncprop.methods.emulator.gaussian_process.gp import GPJaxSurrogate
+from uncprop.methods.emulator.gaussian_process.gp import GPEmulator
 from uncprop.methods.surrogate.distribution import (
     SurrogateDistribution,
     LogDensGPSurrogate,
@@ -64,13 +64,13 @@ def log_density_design(posterior: Posterior, design_fwd: Dataset) -> Dataset:
     return Dataset(X=X, y=log_dens.reshape(-1, 1))
 
 
-def fit_frequency_surrogate(posterior: Posterior,
-                            design_fwd: Dataset,
-                            surrogate_tag: str,
-                            gp_train_args: dict | None = None,
-                            jitter: float = 0.0,
-                            verbose: bool = False) -> tuple[SurrogateDistribution, dict]:
-    """ Top-level function for fitting a frequency-experiment surrogate
+def fit_frequency_emulator(posterior: Posterior,
+                           design_fwd: Dataset,
+                           surrogate_tag: str,
+                           gp_train_args: dict | None = None,
+                           jitter: float = 0.0,
+                           verbose: bool = False) -> tuple[SurrogateDistribution, dict]:
+    """ Fit an emulator and return the surrogate distribution it induces
 
     Args:
         posterior: the exact Posterior being approximated.
@@ -78,10 +78,10 @@ def fit_frequency_surrogate(posterior: Posterior,
                     `construct_frequency_design`; shared across tags.
         surrogate_tag: one of 'loglik', 'clip', 'fwd'.
         gp_train_args: passed to `train_gp_hyperpars` (e.g. max_iters).
-        jitter: extra jitter added to predictive covariances (GPJaxSurrogate).
+        jitter: extra jitter added to predictive covariances (GPEmulator).
 
     Returns:
-        (posterior_surrogate, fit_info) where fit_info holds the fitted
+        (surrogate_distribution, fit_info) where fit_info holds the fitted
         hyperparameters (per output) and the optimizer start/final losses.
     """
     if surrogate_tag not in SURROGATE_TAGS:
@@ -93,47 +93,47 @@ def fit_frequency_surrogate(posterior: Posterior,
     if surrogate_tag in ('loglik', 'clip'):
         design = log_density_design(posterior, design_fwd)
         gps, fit_info = _fit_single_output_gps(design, gp_train_args, verbose)
-        gp_surrogate = _assemble_batch_surrogate(gps, design, jitter)
+        emulator = _assemble_batch_emulator(gps, design, jitter)
 
         if surrogate_tag == 'loglik':
-            post_surrogate = LogDensGPSurrogate(log_dens=gp_surrogate,
-                                                support=posterior.support)
+            surrogate_distribution = LogDensGPSurrogate(log_dens=emulator,
+                                                        support=posterior.support)
         else:
             def log_dens_upper_bound(x: ArrayLike) -> Array:
                 return (posterior.likelihood.log_density_upper_bound(x)
                         + posterior.prior.log_density(x))
 
-            post_surrogate = LogDensClippedGPSurrogate(log_dens=gp_surrogate,
-                                                       log_dens_upper_bound=log_dens_upper_bound,
-                                                       support=posterior.support)
+            surrogate_distribution = LogDensClippedGPSurrogate(log_dens=emulator,
+                                                               log_dens_upper_bound=log_dens_upper_bound,
+                                                               support=posterior.support)
     else:
         gps, fit_info = _fit_single_output_gps(design_fwd, gp_train_args, verbose)
-        gp_surrogate = _assemble_batch_surrogate(gps, design_fwd, jitter)
-        post_surrogate = FwdModelGaussianSurrogate(gp=gp_surrogate,
-                                                   log_prior=posterior.prior.log_density,
-                                                   y=posterior.likelihood.observation,
-                                                   noise_cov_tril=posterior.likelihood.noise_cov_tril,
-                                                   support=posterior.support)
+        emulator = _assemble_batch_emulator(gps, design_fwd, jitter)
+        surrogate_distribution = FwdModelGaussianSurrogate(gp=emulator,
+                                                           log_prior=posterior.prior.log_density,
+                                                           y=posterior.likelihood.observation,
+                                                           noise_cov_tril=posterior.likelihood.noise_cov_tril,
+                                                           support=posterior.support)
 
-    return post_surrogate, fit_info
+    return surrogate_distribution, fit_info
 
 
 def sample_log_density_trajectories(key: PRNGKey,
-                                    posterior_surrogate: SurrogateDistribution,
+                                    surrogate_distribution: SurrogateDistribution,
                                     x: ArrayLike,
                                     n: int,
                                     *,
                                     include_nugget: bool) -> Array:
     """
     Draw n trajectories of the random unnormalized log-density at the points x,
-    for any SurrogateDistribution implementing `sample_surrogate_pred` and
+    for any SurrogateDistribution implementing `sample_emulator_prediction` and
     `log_density_from_samples` (all three surrogate types here). The GP
     trajectories include the GP nugget if `include_nugget`.
 
     Returns the (n, n_x) matrix F with F[s, j] = log pi_tilde(x_j; f^{(s)}).
     """
-    pred_samples = posterior_surrogate.sample_surrogate_pred(key, x, n=n, include_nugget=include_nugget)
-    return posterior_surrogate.log_density_from_samples(pred_samples, x)
+    pred_samples = surrogate_distribution.sample_emulator_prediction(key, x, n=n, include_nugget=include_nugget)
+    return surrogate_distribution.log_density_from_samples(pred_samples, x)
 
 
 # -----------------------------------------------------------------------------
@@ -175,11 +175,11 @@ def _fit_single_output_gps(design: Dataset,
     return gps, info
 
 
-def _assemble_batch_surrogate(gps: list, design: Dataset, jitter: float) -> GPJaxSurrogate:
+def _assemble_batch_emulator(gps: list, design: Dataset, jitter: float) -> GPEmulator:
     """
     Assemble fitted single-output gpjax posteriors (one per output column of
     `design`, RBF kernel, constant mean, Gaussian likelihood) into one batched
-    GP with per-output hyperparameters, wrapped as a GPJaxSurrogate. For a
+    GP with per-output hyperparameters, wrapped as a GPEmulator. For a
     single output this reduces to the wrapping done in the VSEM experiment.
     """
     q = len(gps)
@@ -197,4 +197,4 @@ def _assemble_batch_surrogate(gps: list, design: Dataset, jitter: float) -> GPJa
     gp_likelihood = gpx.likelihoods.Gaussian(num_datapoints=design.n, obs_stddev=obs_sd)
     batched_gp_post = gp_prior * gp_likelihood
 
-    return GPJaxSurrogate(gp=batched_gp_post, design=design, jitter=jitter)
+    return GPEmulator(gp=batched_gp_post, design=design, jitter=jitter)

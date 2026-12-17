@@ -1,9 +1,9 @@
 """
-Tests for GPJaxSurrogate.
+Tests for GPEmulator.
 
 1. Mean, covariances and prior variance match a dense NumPy computation.
 2. Predictions and EUP log densities match the previous implementation
-   (fixture from commit dde2b04, see tests/fixtures/make_gp_surrogate_fixtures.py).
+   (fixture from commit dde2b04, see tests/fixtures/make_gp_fixtures.py).
 3. Internal consistency of variance, covariance and cross_covariance.
 4. At the design inputs the latent variance is at most the nugget.
 5. representer_weights solves the design system.
@@ -24,7 +24,7 @@ import jax.random as jr
 import numpy as np
 import pytest
 
-from uncprop.methods.emulator.gaussian_process.gp import GPJaxSurrogate
+from uncprop.methods.emulator.gaussian_process.gp import GPEmulator
 from uncprop.methods.surrogate.distribution import (
     LogDensGPSurrogate,
     LogDensClippedGPSurrogate,
@@ -102,7 +102,7 @@ def synthetic(request):
 
 @pytest.fixture(scope='module')
 def frequency_reference():
-    return np.load(FIXTURES / 'gp_surrogate_reference.npz')
+    return np.load(FIXTURES / 'gp_reference.npz')
 
 
 @pytest.fixture(scope='module')
@@ -112,7 +112,7 @@ def frequency_posterior():
     return posterior
 
 
-def reference_gp(ref, tag) -> GPJaxSurrogate:
+def reference_gp(ref, tag) -> GPEmulator:
     q = ref[f'{tag}_Y'].shape[1]
     return build_gp(ref[f'{tag}_X'], ref[f'{tag}_Y'],
                     lengthscale=ref[f'{tag}_lengthscale'].reshape(q, 1),
@@ -121,7 +121,7 @@ def reference_gp(ref, tag) -> GPJaxSurrogate:
 
 
 def reference_posterior_surrogate(gp, posterior, tag):
-    """The surrogate-induced posterior, built as in fit_frequency_surrogate."""
+    """The surrogate-induced posterior, built as in fit_frequency_emulator."""
     if tag == 'loglik':
         return LogDensGPSurrogate(log_dens=gp, support=posterior.support)
     if tag == 'clip':
@@ -194,8 +194,8 @@ def test_matches_previous_implementation(frequency_reference, frequency_posterio
     assert_close(pred.cov, ref[f'{tag}_pred_cov'].reshape(q, m, m))
 
     surrogate_post = reference_posterior_surrogate(gp, frequency_posterior, tag)
-    plugin = surrogate_post.expected_surrogate_approx(include_nugget=True).log_density(x)
-    eup = surrogate_post.expected_density_approx(include_nugget=True).log_density(x)
+    plugin = surrogate_post.plug_in_mean_posterior(include_nugget=True).log_density(x)
+    eup = surrogate_post.expected_unnormalized_posterior(include_nugget=True).log_density(x)
     assert_close(plugin, ref[f'{tag}_plugin'])
     assert_close(eup, ref[f'{tag}_eup'])
 
@@ -270,7 +270,7 @@ def test_ill_conditioned_vsem():
     assert eigenvalues.min() >= -1e-9 * variance.max()
 
     surrogate_post = LogDensGPSurrogate(log_dens=gp)
-    eup = surrogate_post.expected_density_approx(include_nugget=True).log_density(x)
+    eup = surrogate_post.expected_unnormalized_posterior(include_nugget=True).log_density(x)
     assert np.all(np.isfinite(eup))
 
 
@@ -298,8 +298,8 @@ def test_include_nugget_is_required(synthetic):
 
     if gp.output_dim == 1:
         surrogate_post = LogDensGPSurrogate(log_dens=gp)
-        for method in (surrogate_post.expected_surrogate_approx,
-                       surrogate_post.expected_density_approx):
+        for method in (surrogate_post.plug_in_mean_posterior,
+                       surrogate_post.expected_unnormalized_posterior):
             with pytest.raises(TypeError):
                 method()
 

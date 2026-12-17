@@ -1,3 +1,4 @@
+"""Surrogate distributions: random probability distributions induced by an emulator."""
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
@@ -17,116 +18,119 @@ from uncprop.methods.probability.gaussian import (
     log_clipped_lognormal_mean,
     _gaussian_log_density_tril,
 )
-from uncprop.methods.emulator.emulator import PredDist, Surrogate
-from uncprop.methods.emulator.gaussian_process.gp import GPJaxSurrogate
+from uncprop.methods.emulator.emulator import Emulator, PredDist
+from uncprop.methods.emulator.gaussian_process.gp import GPEmulator
 
 
 class SurrogateDistribution(ABC):
-    """
-    This class represents a random probability distribution, where the
-    randomness stems from a Surrogate. A typical example is a
-    surrogate-based approximation to an underlying forward model or 
-    the log-density, which induces a random distribution.
+    r"""
+    A random probability distribution induced by an emulator.
 
-    More formally, this class represents the random distribution:
-        pi(u; f) = p(u; f) / Z(f), Z(f) = int_u p(u; f) du
-    where f is a (random) surrogate. Therefore, the p(u; f), Z(f),
-    and pi(u; f) represent the random unnormalized density, random
-    normalizing constant, and random normalized density, respectively.
+    Let f be the emulator, a random function with the emulator's predictive
+    distribution. Each realization of f defines an unnormalized density
+    p(u; f) on the parameter space, and so the random distribution
+
+        pi(u; f) = p(u; f) / Z(f),        Z(f) = int p(u; f) du.
+
+    p(u; f), Z(f) and pi(u; f) are the random unnormalized density, normalizing
+    constant and normalized density. A subclass fixes how p depends on f; for
+    example, f may emulate the log density, p(u; f) = exp{f(u)}, or a forward
+    model G inside a Gaussian likelihood, p(u; f) = pi_0(u) N(y | f(u), C).
+
+    Two deterministic approximations of pi have explicit unnormalized densities:
+
+        plug-in mean posterior:            p(u; E[f])
+        expected unnormalized posterior:   E[p(u; f)]
     """
 
     @property
     @abstractmethod
-    def surrogate(self) -> Surrogate:
+    def emulator(self) -> Emulator:
+        """The emulator f."""
         pass
 
     @property
     @abstractmethod
     def dim(self) -> int:
+        """Dimension of the parameter space."""
         pass
 
     @property
     @abstractmethod
     def support(self) -> tuple[ArrayLike, ArrayLike]:
+        """Lower and upper bounds of the parameter space."""
         pass
 
-    def log_density_from_pred(self, pred: PredDist) -> PredDist:
+    def log_density_from_prediction(self, pred: PredDist) -> PredDist:
         """
-        The log density parameterized as a function of the surrogate
-        predictive distribution. `pred` represents surrogate predictions
-        at a set of points. This function returns a Distribution representing
-        the pushforward of the surrogate predictions through the log density
-        map.
+        Push an emulator predictive distribution through the log-density map.
+
+        `pred` is the predictive distribution of f at a set of inputs u. Returns
+        the distribution of log p(u; f) at those inputs.
         """
         raise NotImplementedError
 
     def log_density_from_samples(self, pred_samples: Array,
                                  input: ArrayLike) -> Array:
-        """Push concrete surrogate output samples through the log-density map.
+        """Push samples of the emulator through the log-density map.
 
-        Array-based analog of ``log_density_from_pred``: where
-        ``log_density_from_pred`` operates on a predictive distribution,
-        this method operates on concrete samples of that distribution.
-        Converts surrogate-output samples at a set of input points into
-        concrete log-density values.
+        The sample-based analog of `log_density_from_prediction`: for each
+        sample f^(s) of the emulator outputs at the inputs u_1, ..., u_K,
+        returns log p(u_i; f^(s)).
 
         Subclasses must override.
 
         Parameters
         ----------
         pred_samples : Array
-            Samples from ``sample_surrogate_pred(key, input, n)``.
-            Shape depends on the surrogate type (single- vs. multi-output).
+            Samples from ``sample_emulator_prediction(key, input, n)``.
+            The shape depends on the emulator (single- vs. multi-output).
         input : ArrayLike, shape (K, d)
             The input points that ``pred_samples`` correspond to.
 
         Returns
         -------
         log_density_samples : Array, shape (n, K)
-            Entry [s, i] is the log unnormalized posterior density at
-            ``input[i]`` for the s-th sample.
+            Entry [s, i] is log p(u_i; f^(s)).
         """
         raise NotImplementedError
-    
+
     def log_density(self, input: ArrayLike, *, include_nugget: bool) -> PredDist:
         """
-        Same return type as `log_density_from_pred` but first computes
-        the surrogate predictions at a set of inputs. Then pushes the
-        distribution through the log density map. `include_nugget` is
-        passed to the surrogate's `predict`.
-        """
-        pred = self.surrogate.predict(input, include_nugget=include_nugget)
-        return self.log_density_from_pred(pred)
+        The distribution of log p(u; f) at a set of inputs u.
 
-    def sample_surrogate_pred(self, key: PRNGKey, input: ArrayLike, n: int = 1, *,
-                              include_nugget: bool) -> Array:
+        Computes the emulator predictive distribution at `input` and passes it
+        to `log_density_from_prediction`. `include_nugget` is passed to the
+        emulator's `predict`.
         """
-        Sample the surrogate predictive distribution jointly at a set of inputs.
-        `include_nugget` is passed to the surrogate's `predict`.
+        pred = self.emulator.predict(input, include_nugget=include_nugget)
+        return self.log_density_from_prediction(pred)
 
-        Returns an array of shape (n, q, K) for K inputs.
+    def sample_emulator_prediction(self, key: PRNGKey, input: ArrayLike, n: int = 1, *,
+                                   include_nugget: bool) -> Array:
         """
-        return self.surrogate.predict(input, include_nugget=include_nugget).sample(key, n=n)
+        Sample the emulator predictive distribution jointly at a set of inputs.
+        `include_nugget` is passed to the emulator's `predict`.
+
+        Returns an array of shape (n, q, K) for K inputs and q emulator outputs.
+        """
+        return self.emulator.predict(input, include_nugget=include_nugget).sample(key, n=n)
 
     def sample_trajectory(self, key: PRNGKey, **kwargs) -> Distribution:
-        """ Returns a Distribution representing a trajectory of the random distribution 
-        
-        Since a SurrogateDistribution is a random distribution, a trajectory of a 
-        SurrogateDistribution is a deterministic Distribution. Subclasses will often 
-        implement this by sampling a log density trajectory and then returning a 
-        DistributionFromDensity. However, there may be other cases.
+        """Sample a realization of the random distribution.
+
+        A realization of pi(u; f) is a deterministic Distribution. Subclasses
+        typically sample a log-density trajectory and return a
+        DistributionFromDensity.
         """
         raise NotImplementedError('sample_trajectory() not implemented by SurrogateDistribution object.')
 
-    def expected_surrogate_approx(self, *, include_nugget: bool) -> Distribution:
-        """ aka 'plug-in mean' """
+    def plug_in_mean_posterior(self, *, include_nugget: bool) -> Distribution:
+        """The plug-in mean posterior, with unnormalized density p(u; E[f])."""
         raise NotImplementedError
 
-    def expected_log_density_approx(self, *, include_nugget: bool) -> Distribution:
-        raise NotImplementedError
-
-    def expected_density_approx(self, *, include_nugget: bool) -> Distribution:
-        """ aka 'expected unnormalized posterior' """
+    def expected_unnormalized_posterior(self, *, include_nugget: bool) -> Distribution:
+        """The expected unnormalized posterior (EUP), with unnormalized density E[p(u; f)]."""
         raise NotImplementedError
 
 
@@ -136,83 +140,78 @@ class SurrogateDistribution(ABC):
 
 class LogDensGPSurrogate(SurrogateDistribution):
     """
-    A SurrogateDistribution defined by a Gaussian log-density surrogate.
-    Concretely, the random distribution is:
-        pi(u; f) = exp{f(u)} / Z(f), Z(f) = int_u exp{f(u)} du, where f(u) ~ N(m(u), C(u))
+    A SurrogateDistribution induced by a Gaussian process emulator f of the
+    log density:
 
-    That is, f is a Gaussian process.
+        pi(u; f) = exp{f(u)} / Z(f),        Z(f) = int exp{f(u)} du.
     """
 
     def __init__(self, 
-                 log_dens: GPJaxSurrogate, 
+                 log_dens: GPEmulator, 
                  support: tuple[ArrayLike, ArrayLike] | None = None):
-        if not isinstance(log_dens, GPJaxSurrogate):
-            raise ValueError(f'LogDensGPSurrogate requires `log_dens` to be a GPJaxSurrogate, got {type(log_dens)}')
+        if not isinstance(log_dens, GPEmulator):
+            raise ValueError(f'LogDensGPSurrogate requires `log_dens` to be a GPEmulator, got {type(log_dens)}')
         if log_dens.output_dim != 1:
             raise ValueError(f'The log-density GP must have one output, got {log_dens.output_dim}')
 
         if support is None:
             support = (-jnp.inf, jnp.inf)
 
-        self._surrogate = log_dens
+        self._emulator = log_dens
         self._support = support
 
     @property
-    def surrogate(self):
-        return self._surrogate
+    def emulator(self):
+        return self._emulator
     
     @property
     def dim(self):
-        return self.surrogate.input_dim
+        return self.emulator.input_dim
     
     @property
     def support(self):
         return self._support
     
-    def log_density_from_pred(self, pred: PredDist):
-        """ Surrogate predictions are log-density predictions """
+    def log_density_from_prediction(self, pred: PredDist):
+        """Emulator predictions are log-density predictions."""
         return pred
 
-    def sample_surrogate_pred(self, key: PRNGKey, input: ArrayLike, n: int = 1, *,
-                              include_nugget: bool) -> Array:
+    def sample_emulator_prediction(self, key: PRNGKey, input: ArrayLike, n: int = 1, *,
+                                   include_nugget: bool) -> Array:
         """
-        Sample the log-density surrogate jointly at K inputs. The GP has a
+        Sample the log-density emulator jointly at K inputs. The GP has a
         single output, so the output axis is removed: returns shape (n, K).
         """
-        samples = super().sample_surrogate_pred(key, input, n, include_nugget=include_nugget)
+        samples = super().sample_emulator_prediction(key, input, n, include_nugget=include_nugget)
         return samples[:, 0, :]
 
     def log_density_from_samples(self, pred_samples: Array,
                                  input: ArrayLike) -> Array:
-        """For a log-density GP surrogate, samples ARE log-density values."""
+        """For a log-density emulator, the samples are log-density values."""
         return pred_samples
 
-    def expected_surrogate_approx(self, *, include_nugget: bool) -> DistributionFromDensity:
+    def plug_in_mean_posterior(self, *, include_nugget: bool) -> DistributionFromDensity:
         """
-        Plug-in surrogate mean as log-density approximation: log density mu(x).
+        The plug-in mean posterior: log density mu(x), the GP mean.
 
         The GP mean does not depend on the nugget, so `include_nugget` does not
         change the result. It is required so that all SurrogateDistribution
         classes share this signature.
         """
 
-        gp = self.surrogate
-        surrogate_mean = lambda x: gp.mean(x)[0]
+        gp = self.emulator
+        plug_in_log_density = lambda x: gp.mean(x)[0]
 
-        return DistributionFromDensity(log_dens=surrogate_mean,
+        return DistributionFromDensity(log_dens=plug_in_log_density,
                                        dim=gp.input_dim)
 
-    def expected_log_density_approx(self, *, include_nugget: bool) -> DistributionFromDensity:
-        """ Surrogate is the log-density, so equivalent to expected_surrogate_approx. """
-        return self.expected_surrogate_approx(include_nugget=include_nugget)
-
-    def expected_density_approx(self, *, include_nugget: bool) -> Distribution:
+    def expected_unnormalized_posterior(self, *, include_nugget: bool) -> Distribution:
         """
-        Density surrogate exp{f(u)} is log-normal, so its expectation is the
-        log-normal mean: log density mu(x) + v(x) / 2, where v is the GP variance
-        (with the nugget if `include_nugget`).
+        The expected unnormalized posterior. exp{f(x)} is log-normal, so its
+        expectation is the log-normal mean: log density mu(x) + v(x) / 2, where v
+        is the GP variance (with the nugget if `include_nugget`).
         """
-        gp = self.surrogate
+        gp = self.emulator
 
         def log_expected_dens(x):
             mean = gp.mean(x)[0]
@@ -230,50 +229,50 @@ class LogDensClippedGPSurrogate(SurrogateDistribution):
     bound. This is useful when the posterior density being approximated has a 
     known upper bound.
 
-    The GP f(u) is still considered the "surrogate" here (`self.surrogate`); the clipping
-    transformation is simply applied post-hoc to any predictive quantities.
+    The emulator is the GP f (`self.emulator`); the clipping is applied to
+    its predictions.
     """
 
     def __init__(self, 
-                 log_dens: GPJaxSurrogate,
+                 log_dens: GPEmulator,
                  log_dens_upper_bound: Callable[[ArrayLike], Array],
                  support: tuple[ArrayLike, ArrayLike] | None = None):
-        if not isinstance(log_dens, GPJaxSurrogate):
-            raise ValueError(f'LogDensGPSurrogate requires `log_dens` to be a GPJaxSurrogate, got {type(log_dens)}')
+        if not isinstance(log_dens, GPEmulator):
+            raise ValueError(f'LogDensGPSurrogate requires `log_dens` to be a GPEmulator, got {type(log_dens)}')
         if log_dens.output_dim != 1:
             raise ValueError(f'The log-density GP must have one output, got {log_dens.output_dim}')
 
         if support is None:
             support = (-jnp.inf, jnp.inf)
 
-        self._surrogate = log_dens
+        self._emulator = log_dens
         self._log_dens_upper_bound = log_dens_upper_bound
         self._support = support
 
     @property
-    def surrogate(self):
-        return self._surrogate
+    def emulator(self):
+        return self._emulator
     
     @property
     def dim(self):
-        return self.surrogate.input_dim
+        return self.emulator.input_dim
     
     @property
     def support(self):
         return self._support
     
-    def sample_surrogate_pred(self, key: PRNGKey, input: ArrayLike, n: int = 1, *,
-                              include_nugget: bool) -> Array:
+    def sample_emulator_prediction(self, key: PRNGKey, input: ArrayLike, n: int = 1, *,
+                                   include_nugget: bool) -> Array:
         """
         Sample the GP jointly at K inputs and clip the samples at the upper
         bound. The GP has a single output, so the output axis is removed:
         returns shape (n, K).
         """
-        gaussian_samp = super().sample_surrogate_pred(key, input, n, include_nugget=include_nugget)[:, 0, :]
+        gaussian_samp = super().sample_emulator_prediction(key, input, n, include_nugget=include_nugget)[:, 0, :]
         upper_bound = self._log_dens_upper_bound(input).ravel()
         return jnp.clip(gaussian_samp, max=upper_bound)
     
-    def log_density_from_pred(self, pred: PredDist):
+    def log_density_from_prediction(self, pred: PredDist):
         return pred
 
     def log_density_from_samples(self, pred_samples: Array,
@@ -281,43 +280,39 @@ class LogDensClippedGPSurrogate(SurrogateDistribution):
         """Apply the clip to convert GP samples into clipped log-density samples.
 
         This is idempotent if ``pred_samples`` came from
-        ``self.sample_surrogate_pred`` (which already applies the clip).
+        ``self.sample_emulator_prediction`` (which already applies the clip).
         But it also correctly handles samples of shape (n, K) drawn from the
         raw GP.
         """
         upper_bound = self._log_dens_upper_bound(input).ravel()
         return jnp.clip(pred_samples, max=upper_bound)
 
-    def expected_surrogate_approx(self, *, include_nugget: bool) -> DistributionFromDensity:
+    def plug_in_mean_posterior(self, *, include_nugget: bool) -> DistributionFromDensity:
         """
-        Plug-in mean of the clipped surrogate as log-density approximation:
-        log density E[min{f(x), b(x)}] for f(x) ~ N(mu(x), v(x)), where v is the
-        GP variance (with the nugget if `include_nugget`).
+        The plug-in mean posterior of the clipped emulator g = min{f, b}: log
+        density E[min{f(x), b(x)}] for f(x) ~ N(mu(x), v(x)), where v is the GP
+        variance (with the nugget if `include_nugget`).
         """
         log_dens_upper_bound = self._log_dens_upper_bound
-        gp = self.surrogate
+        gp = self.emulator
 
-        def surrogate_mean(x):
+        def plug_in_log_density(x):
             gaussian_mean = gp.mean(x)[0]
             gaussian_var = gp.variance(x, include_nugget=include_nugget)[0]
             upper_bound = log_dens_upper_bound(x)
             return clipped_gaussian_mean(gaussian_mean, gaussian_var, upper_bound)
 
-        return DistributionFromDensity(log_dens=surrogate_mean,
+        return DistributionFromDensity(log_dens=plug_in_log_density,
                                        dim=gp.input_dim)
 
-    def expected_log_density_approx(self, *, include_nugget: bool) -> DistributionFromDensity:
-        """ Surrogate is the log-density, so equivalent to expected_surrogate_approx. """
-        return self.expected_surrogate_approx(include_nugget=include_nugget)
-
-    def expected_density_approx(self, *, include_nugget: bool) -> Distribution:
+    def expected_unnormalized_posterior(self, *, include_nugget: bool) -> Distribution:
         """
-        Expected clipped density: log density log E[exp(min{f(x), b(x)})] for
-        f(x) ~ N(mu(x), v(x)), where v is the GP variance (with the nugget if
-        `include_nugget`).
+        The expected unnormalized posterior: log density
+        log E[exp(min{f(x), b(x)})] for f(x) ~ N(mu(x), v(x)), where v is the GP
+        variance (with the nugget if `include_nugget`).
         """
         log_dens_upper_bound = self._log_dens_upper_bound
-        gp = self.surrogate
+        gp = self.emulator
 
         def log_expected_dens(x):
             gaussian_mean = gp.mean(x)[0]
@@ -353,7 +348,7 @@ class FwdModelGaussianSurrogate(SurrogateDistribution):
     """
 
     def __init__(self,
-                 gp: GPJaxSurrogate,
+                 gp: GPEmulator,
                  log_prior: Callable,
                  y: Array,
                  noise_cov_tril: Array,
@@ -363,18 +358,18 @@ class FwdModelGaussianSurrogate(SurrogateDistribution):
             support = (-jnp.inf, jnp.inf)
 
         self._support = support
-        self._surrogate = gp
+        self._emulator = gp
         self.log_prior = log_prior
         self.y = y
         self.noise_cov_tril = noise_cov_tril
 
     @property
-    def surrogate(self) -> Surrogate:
-        return self._surrogate
+    def emulator(self) -> Emulator:
+        return self._emulator
 
     @property
     def dim(self) -> int:
-        return self.surrogate.input_dim
+        return self.emulator.input_dim
 
     @property
     def support(self) -> tuple[ArrayLike, ArrayLike]:
@@ -386,10 +381,10 @@ class FwdModelGaussianSurrogate(SurrogateDistribution):
 
     def log_density_from_samples(self, pred_samples: Array,
                                  input: ArrayLike) -> Array:
-        """Push concrete surrogate (forward-model) samples through the
+        """Push samples of the forward-model emulator through the
         unnormalized log-density map.
 
-        For this surrogate, the log-density at input u is
+        The log density at input u is
             log pi(u; f) = log pi_0(u) + log N(y | f(u), C),
         so ``pred_samples`` (which are samples of f at the input points)
         can be fed directly into the Gaussian log-likelihood.
@@ -397,7 +392,7 @@ class FwdModelGaussianSurrogate(SurrogateDistribution):
         Parameters
         ----------
         pred_samples : Array
-            Samples of the surrogate predictive at ``input`` with shape
+            Samples of the emulator predictive at ``input`` with shape
             ``(n, K)`` for single-output GPs or ``(n, p, K)`` for
             multi-output GPs (p = output dim, K = number of inputs).
         input : ArrayLike, shape (K, d)
@@ -433,15 +428,15 @@ class FwdModelGaussianSurrogate(SurrogateDistribution):
 
         return log_lik + log_prior_vals[None, :]
 
-    def expected_surrogate_approx(self, *, include_nugget: bool) -> Distribution:
+    def plug_in_mean_posterior(self, *, include_nugget: bool) -> Distribution:
         """
-        Plug-in mean approximation: log density log pi_0(x) + log N(y | mu(x), C).
+        The plug-in mean posterior: log density log pi_0(x) + log N(y | mu(x), C).
 
         The GP mean does not depend on the nugget, so `include_nugget` does not
         change the result. It is required so that all SurrogateDistribution
         classes share this signature.
         """
-        gp = self.surrogate
+        gp = self.emulator
         log_prior = self.log_prior
         y = self.y
         noise_cov_tril = self.noise_cov_tril
@@ -456,9 +451,9 @@ class FwdModelGaussianSurrogate(SurrogateDistribution):
                                        support=self.support)
     
     
-    def expected_density_approx(self, *, include_nugget: bool) -> Distribution:
+    def expected_unnormalized_posterior(self, *, include_nugget: bool) -> Distribution:
         """
-        The expected likelihood is:
+        The expected unnormalized posterior. The expected likelihood is
 
             E[N(y | f(u), C)] = N(y | m(u), C + diag(v(u))),
 
@@ -470,7 +465,7 @@ class FwdModelGaussianSurrogate(SurrogateDistribution):
             rank one Cholesky updates, but for simplicity the full Cholesky is 
             recomputed for now.
         """
-        gp = self.surrogate
+        gp = self.emulator
         log_prior = self.log_prior
         y = self.y
         noise_cov = self.noise_cov
@@ -487,7 +482,3 @@ class FwdModelGaussianSurrogate(SurrogateDistribution):
                                        dim=gp.input_dim,
                                        support=self.support)
 
-
-# -----------------------------------------------------------------------------
-# gpjax wrapper used for all GP surrogates
-# -----------------------------------------------------------------------------

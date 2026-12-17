@@ -7,14 +7,14 @@ from typing import TypeAlias
 from uncprop.utils.types import ArrayLike
 from uncprop.methods.probability.distribution import Distribution
 
-# predictive distribution of a surrogate at set of inputs
+# predictive distribution of an emulator at a set of inputs
 PredDist: TypeAlias = Distribution
 
 
-class Surrogate(ABC):
+class Emulator(ABC):
     """
-    A surrogate model for a function f: R^d -> R^q, represented by its
-    predictive distribution. For a set of m inputs x, `predict(x)` returns a
+    An emulator of a function f: R^d -> R^q, represented by its predictive
+    distribution. For a set of m inputs x, `predict(x)` returns a
     Distribution over the values of f at those inputs.
     """
 

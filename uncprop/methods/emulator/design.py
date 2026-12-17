@@ -13,7 +13,7 @@ def construct_design(key: PRNGKey,
                      n_design: int, 
                      prior_sampler: Callable[[PRNGKey, int], ArrayLike], 
                      f: Callable) -> Dataset:
-    """ Construct design (training) data for training a surrogate
+    """ Construct design (training) data for training an emulator
 
     Sample design input, then evaluate target function f to
     construct design outputs. Return design as gpjax Dataset object.

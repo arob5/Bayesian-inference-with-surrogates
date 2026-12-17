@@ -43,7 +43,7 @@ from uncprop.problems.angular_frequency.emulator import (
     SURROGATE_TAGS,
     construct_frequency_design,
     log_density_design,
-    fit_frequency_surrogate,
+    fit_frequency_emulator,
     sample_log_density_trajectories,
 )
 
@@ -101,10 +101,10 @@ class FrequencyReplicate(Replicate):
                                                n_design=n_design)
 
         # surrogate for this arm
-        posterior_surrogate, fit_info = fit_frequency_surrogate(posterior=posterior,
-                                                                design_fwd=design_fwd,
-                                                                surrogate_tag=surrogate_tag,
-                                                                **self.surrogate_settings)
+        posterior_surrogate, fit_info = fit_frequency_emulator(posterior=posterior,
+                                                               design_fwd=design_fwd,
+                                                               surrogate_tag=surrogate_tag,
+                                                               **self.surrogate_settings)
 
         # grid for grid-based metrics
         grid = Grid(low=posterior.support[0],
@@ -123,12 +123,12 @@ class FrequencyReplicate(Replicate):
         self.posterior_surrogate = posterior_surrogate
         self.fit_info = fit_info
         self.grid = grid
-        self.surrogate_pred = posterior_surrogate.surrogate.predict(grid.flat_grid, include_nugget=True)
+        self.emulator_pred = posterior_surrogate.emulator.predict(grid.flat_grid, include_nugget=True)
 
     @property
     def design(self):
         """The design actually used to fit this arm's GP (inputs shared across arms)."""
-        return self.posterior_surrogate.surrogate.design
+        return self.posterior_surrogate.emulator.design
 
     def __call__(self,
                  key: PRNGKey,
@@ -173,8 +173,8 @@ class FrequencyReplicate(Replicate):
         F = sample_log_density_trajectories(key_ep, surr, x, n_traj, include_nugget=True)   # (S, M)
         log_dens_grid = {
             'exact': self.posterior.log_density(x).ravel(),
-            'mean': surr.expected_surrogate_approx(include_nugget=True).log_density(x).ravel(),
-            'eup': surr.expected_density_approx(include_nugget=True).log_density(x).ravel(),
+            'mean': surr.plug_in_mean_posterior(include_nugget=True).log_density(x).ravel(),
+            'eup': surr.expected_unnormalized_posterior(include_nugget=True).log_density(x).ravel(),
             'ep': estimate_ep_grid(F, cell_area=cell_area).ravel(),
         }
         density_comparison = DensityComparisonGrid(grid=self.grid, log_dens_grid=log_dens_grid)
@@ -200,7 +200,7 @@ class FrequencyReplicate(Replicate):
         # --- variance-dial curves (illustrative replicates, log-density GP only) ---
         if illustrative and self.surrogate_tag == 'loglik':
             island_mask = maps['island_mask']
-            dial = diag.variance_dial(F=np.asarray(F), mu=np.asarray(self.surrogate_pred.mean).ravel(),
+            dial = diag.variance_dial(F=np.asarray(F), mu=np.asarray(self.emulator_pred.mean).ravel(),
                                       p_mean=np.exp(np.asarray(log_p['mean'])),
                                       theta=np.asarray(x).ravel(), region_mask=island_mask,
                                       t_grid=np.asarray(dial_t_grid), cell_area=cell_area)
@@ -210,7 +210,7 @@ class FrequencyReplicate(Replicate):
         rep_summary = self._summarize_trajectories(F, cell_area, band_prob)
 
         # --- save ---
-        pred = self.surrogate_pred
+        pred = self.emulator_pred
         jnp.savez(out_dir / 'grid_densities.npz',
                   **log_dens_grid,
                   mu=jnp.atleast_2d(pred.mean),
@@ -284,7 +284,7 @@ class FrequencyReplicate(Replicate):
         d['n_modes_exact'] = float(diag.count_modes(p['exact'], rel_height=mode_rel_height))
 
         # emulator variance summaries on the grid
-        s2 = np.asarray(jnp.atleast_2d(self.surrogate_pred.variance))   # (q, M)
+        s2 = np.asarray(jnp.atleast_2d(self.emulator_pred.variance))   # (q, M)
         d['max_s2'] = float(s2.max())
         d['mean_s2_plugin'] = float(np.sum(p['mean'][None, :] * s2, axis=1).max())
 
@@ -312,8 +312,8 @@ class FrequencyReplicate(Replicate):
 
         # 5.4 Tier 0 / Tier 1 from the (unclipped) GP variance and covariance on the grid
         if is_logdens:
-            s2 = np.asarray(self.surrogate_pred.variance).ravel()
-            C = np.asarray(self.surrogate_pred.cov)[0]                    # (M, M), single output
+            s2 = np.asarray(self.emulator_pred.variance).ravel()
+            C = np.asarray(self.emulator_pred.cov)[0]                    # (M, M), single output
             d['tier0_B0'] = diag.tier0_bound_logdens(p['mean'], s2)
             t1 = diag.tier1_index_logdens(p['mean'], C)
             d['tier1_V'] = t1['V']
@@ -362,7 +362,7 @@ class FrequencyReplicate(Replicate):
         # 5.7 island threshold check and EP mass budget on the collapse region
         island, island_mask = diag.island_indicator(p['eup'], p['mean'], frac=0.5)
         maps['island_mask'] = island_mask
-        s2_all = np.atleast_2d(np.asarray(self.surrogate_pred.variance))     # (q, M)
+        s2_all = np.atleast_2d(np.asarray(self.emulator_pred.variance))     # (q, M)
         j_mode = int(np.argmax(p['eup']))
         d['eup_mode_sd'] = float(np.sqrt(s2_all[:, j_mode].max()))
         d['island_threshold_sd'] = diag.island_threshold_sd(island)

@@ -1,4 +1,4 @@
-"""Shared helpers for tests that need a small GPJaxSurrogate with fixed hyperparameters."""
+"""Shared helpers for tests that need a small GPEmulator with fixed hyperparameters."""
 import gpjax as gpx
 import jax.numpy as jnp
 import jax.random as jr
@@ -6,12 +6,12 @@ import numpy as np
 from gpjax import Dataset
 from gpjax.gps import Prior as GPPrior
 
-from uncprop.methods.emulator.gaussian_process.gp import GPJaxSurrogate
+from uncprop.methods.emulator.gaussian_process.gp import GPEmulator
 from uncprop.methods.emulator.gaussian_process.covariance_functions import BatchedRBF
 
 
-def build_gp(X, Y, lengthscale, variance, mean_const, obs_sd, jitter=0.0) -> GPJaxSurrogate:
-    """GPJaxSurrogate with an RBF kernel and constant mean per output, fixed hyperparameters.
+def build_gp(X, Y, lengthscale, variance, mean_const, obs_sd, jitter=0.0) -> GPEmulator:
+    """GPEmulator with an RBF kernel and constant mean per output, fixed hyperparameters.
 
     Shapes: X (n, d), Y (n, q), lengthscale (q, d), variance, mean_const, obs_sd (q,).
     """
@@ -24,10 +24,10 @@ def build_gp(X, Y, lengthscale, variance, mean_const, obs_sd, jitter=0.0) -> GPJ
     likelihood = gpx.likelihoods.Gaussian(num_datapoints=X.shape[0],
                                           obs_stddev=jnp.asarray(obs_sd).reshape(q))
     posterior = GPPrior(mean_function=meanf, kernel=kernel) * likelihood
-    return GPJaxSurrogate(posterior, Dataset(X=X, y=Y), jitter=jitter)
+    return GPEmulator(posterior, Dataset(X=X, y=Y), jitter=jitter)
 
 
-def small_gp_2d() -> GPJaxSurrogate:
+def small_gp_2d() -> GPEmulator:
     """A GP on [0, 1]^2 with q = 2 outputs, n = 10, fixed hyperparameters."""
     X = np.asarray(jr.uniform(jr.key(0), (10, 2)))
     Y = np.stack([np.sin(3 * X[:, 0]) + X[:, 1], np.cos(2 * X[:, 1]) * X[:, 0]], axis=1)

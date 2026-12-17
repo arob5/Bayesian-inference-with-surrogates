@@ -1,7 +1,7 @@
 r"""
 The predictive process: a finite-rank trajectory model built from a GP at a set of nodes.
 
-Notation follows `GPJaxSurrogate`: mu and c are the latent posterior mean and
+Notation follows `GPEmulator`: mu and c are the latent posterior mean and
 covariance given the design, and k is the prior kernel. For nodes
 u = (u_1, ..., u_B), per output,
 
@@ -29,7 +29,7 @@ from typing import Protocol
 import jax
 import jax.numpy as jnp
 
-from uncprop.methods.emulator.gaussian_process.gp import GPConditioningSet, GPJaxSurrogate
+from uncprop.methods.emulator.gaussian_process.gp import GPConditioningSet, GPEmulator
 from uncprop.utils.types import Array, ArrayLike, PRNGKey
 from uncprop.methods.emulator.trajectory import FiniteRankTrajectory
 
@@ -41,7 +41,7 @@ class NodeSelector(Protocol):
     keyword-only arguments, fixed with `functools.partial` when needed.
     """
 
-    def __call__(self, key: PRNGKey, gp: GPJaxSurrogate, candidates: Array,
+    def __call__(self, key: PRNGKey, gp: GPEmulator, candidates: Array,
                  num_nodes: int) -> Array:
         """Choose `num_nodes` nodes.
 
@@ -65,8 +65,8 @@ class PredictiveProcess(FiniteRankTrajectory):
     z; `init`, `evaluate` and `pcn_step` are those of `FiniteRankTrajectory`.
 
     The factor L_u is that of a `GPConditioningSet` with inputs u, built with
-    `GPJaxSurrogate.condition_on`, and Phi(x)^T = L_u^{-1} c(u, x) is
-    `GPJaxSurrogate.whitened_conditioning_cross_covariance`. The values in the
+    `GPEmulator.condition_on`, and Phi(x)^T = L_u^{-1} c(u, x) is
+    `GPEmulator.whitened_conditioning_cross_covariance`. The values in the
     set are not used.
 
     Redundant nodes: node u_i is skipped for an output if its conditional
@@ -76,7 +76,7 @@ class PredictiveProcess(FiniteRankTrajectory):
     """
 
     def __init__(self,
-                 gp: GPJaxSurrogate,
+                 gp: GPEmulator,
                  nodes: ArrayLike,
                  conditioning_threshold: float = 1e-8):
         """
@@ -139,7 +139,7 @@ class PredictiveProcess(FiniteRankTrajectory):
 
 
 def greedy_imse_nodes(key: PRNGKey,
-                      gp: GPJaxSurrogate,
+                      gp: GPEmulator,
                       candidates: ArrayLike,
                       num_nodes: int,
                       *,
@@ -206,7 +206,7 @@ def greedy_imse_nodes(key: PRNGKey,
 
 
 def build_predictive_process(key: PRNGKey,
-                             gp: GPJaxSurrogate,
+                             gp: GPEmulator,
                              candidates: ArrayLike,
                              node_selector: NodeSelector,
                              *,
@@ -264,12 +264,12 @@ def build_predictive_process(key: PRNGKey,
 # Private helpers
 # -----------------------------------------------------------------------------
 
-def _construct_node_conditioning_set(gp: GPJaxSurrogate, nodes: Array,
+def _construct_node_conditioning_set(gp: GPEmulator, nodes: Array,
                                      conditioning_threshold: float) -> GPConditioningSet:
     r"""Build the conditioning set whose factor L_u defines the predictive process.
 
     The nodes u_1, ..., u_B are added to an empty set in order with
-    `GPJaxSurrogate.condition_on`. For each output, node u_i is conditioned on
+    `GPEmulator.condition_on`. For each output, node u_i is conditioned on
     only if its conditional variance given the earlier nodes kept for that
     output exceeds eps k(u_i, u_i); otherwise it is redundant for that output
     and is skipped. Per output, the result therefore satisfies
