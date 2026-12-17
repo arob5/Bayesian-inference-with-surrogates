@@ -187,15 +187,6 @@ class SurrogateDistribution(ABC):
     def expected_density_approx(self, *, include_nugget: bool) -> Distribution:
         """ aka 'expected unnormalized posterior' """
         raise NotImplementedError
-    
-    def expected_normalized_density_approx(self, *args, **method_kwargs) -> Distribution:
-        """ aka 'expected posterior' """
-        raise NotImplementedError
-    
-    def _expected_normalized_imputation(self, 
-                                        n_trajectory: int = 100, 
-                                        n_samp_per_trajectory: int = 1):
-        raise NotImplementedError
 
 
 # -----------------------------------------------------------------------------
@@ -669,26 +660,6 @@ class GPJaxSurrogate(Surrogate):
         self._nugget = nugget
         self._lower_cholesky, self._alpha = self._factor_design()
 
-    @classmethod
-    def _from_lower_cholesky_factor(cls,
-                                    gp: ConjugatePosterior,
-                                    design: Dataset,
-                                    lower_cholesky: Array,
-                                    alpha: Array,
-                                    nugget: Array) -> GPJaxSurrogate:
-        """Build an instance from an existing factorization, without refactoring.
-
-        `lower_cholesky` (q, n, n) and `alpha` (q, n) must be L and alpha for
-        `design` and `nugget`, as defined in the class docstring.
-        """
-        surrogate = cls.__new__(cls)
-        surrogate._gp = gp
-        surrogate._design = design
-        surrogate._nugget = nugget
-        surrogate._lower_cholesky = lower_cholesky
-        surrogate._alpha = alpha
-        return surrogate
-
     # -------------------------------------------------------------------------
     # Properties
     # -------------------------------------------------------------------------
@@ -884,49 +855,6 @@ class GPJaxSurrogate(Surrogate):
     # -------------------------------------------------------------------------
     # Conditioning
     # -------------------------------------------------------------------------
-
-    def condition(self, x: ArrayLike, y: ArrayLike) -> GPJaxSurrogate:
-        r"""Condition on k further observations (x, y), with noise variance tau.
-
-        The new observations are treated like the design: noisy observations of
-        f with variance tau. The Cholesky factor is extended by one block,
-
-            L_new = [[L, 0], [A(x)^T, L_S]],    L_S L_S^T = c(x, x) + tau I,
-
-            alpha_new = [alpha; L_S^{-1} (y - mu(x))],
-
-        which equals the factorization of the augmented design. `self` is not
-        modified.
-
-        Used only by the old RKpCN code, and to be removed with it. To condition
-        on noise-free values of the latent f, use `condition_on`.
-
-        Args:
-            x: new inputs, shape (k, d).
-            y: new outputs, shape (k, q).
-
-        Returns:
-            A new GPJaxSurrogate whose design is the old design followed by (x, y).
-        """
-        x = self._reshape_inputs(x)
-        y = jnp.asarray(y).reshape(-1, self.output_dim)
-        n, k = self._design.n, x.shape[0]
-
-        Linv_kXx = self._whitened_design_cross_covariance(x)              # (q, n, k)
-        schur = self.covariance(x, include_nugget=True)                   # (q, k, k)
-        schur_lower_cholesky = jnp.linalg.cholesky(schur)
-        residual = y.T - self.mean(x)                                     # (q, k)
-        alpha_new = solve_triangular(schur_lower_cholesky, residual[..., None], lower=True)[..., 0]
-
-        q = self.output_dim
-        lower_cholesky = jnp.zeros((q, n + k, n + k))
-        lower_cholesky = lower_cholesky.at[:, :n, :n].set(self._lower_cholesky)
-        lower_cholesky = lower_cholesky.at[:, n:, :n].set(jnp.swapaxes(Linv_kXx, 1, 2))
-        lower_cholesky = lower_cholesky.at[:, n:, n:].set(schur_lower_cholesky)
-        alpha = jnp.concatenate([self._alpha, alpha_new], axis=1)
-
-        design = self._design + Dataset(X=x, y=y)
-        return self._from_lower_cholesky_factor(self._gp, design, lower_cholesky, alpha, self._nugget)
 
     def empty_conditioning_set(self, max_points: int) -> GPConditioningSet:
         """A conditioning set with no points and room for `max_points`.
