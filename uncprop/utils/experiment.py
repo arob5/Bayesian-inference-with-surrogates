@@ -1,23 +1,22 @@
-# uncprop/utils/experiment.py
 """
 Utilities for running multiple replicates of surrogate-based posterior
 approximation experiment.
 """
 from __future__ import annotations
-from abc import ABC, abstractmethod
+
+from abc import abstractmethod
 from collections.abc import Callable, Sequence
 from datetime import datetime
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-
 import time
 import sys
 
-import numpy as np
 import jax.numpy as jnp
 import jax.random as jr
-from uncprop.custom_types import PRNGKey
+
+from uncprop.utils.types import PRNGKey
 
 
 class Replicate:

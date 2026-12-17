@@ -1,18 +1,17 @@
-# uncprop/utils/plot.py
-
+"""Plotting helpers shared by the experiments."""
 from collections.abc import Mapping
+import math
 
 import matplotlib.pyplot as plt
 from matplotlib.axes import Axes
 from matplotlib.figure import Figure
 import seaborn as sns
-
 import jax.numpy as jnp
 import numpy as np
-import math
 from jax.scipy.stats import norm
 
-from uncprop.custom_types import Array
+from uncprop.utils.types import Array, ArrayLike
+
 
 def set_plot_theme():
     sns.set_theme(style='ticks', palette='colorblind')
@@ -274,6 +273,7 @@ def plot_gp_1d(x: Array,
 import matplotlib as mpl
 import matplotlib.ticker as ticker
 from jax.scipy.special import logsumexp
+from scipy.stats import gaussian_kde
 
 # Colors for plotting a 1-D GP emulator: mean, credible band, design points,
 # true target function.
@@ -328,41 +328,6 @@ def trajectory_band_stats(samples: Array,
     return {'mean': mean, 'lower': lower, 'upper': upper}
 
 
-def clipped_gaussian_band_stats(m: Array, sd: Array, b: Array,
-                                interval_prob: float = 0.95) -> dict[str, Array]:
-    """
-    Mean and central interval of Y = min(X, b), X ~ N(m, sd^2), elementwise.
-    The interval is the clipped interval of X (exact, since min(., b) is monotone).
-    """
-    from uncprop.utils.distribution import clipped_gaussian_mean
-
-    m, sd, b = jnp.asarray(m), jnp.asarray(sd), jnp.asarray(b)
-    z = norm.ppf(1 - (1 - interval_prob) / 2)
-    return {
-        'mean': clipped_gaussian_mean(m, sd**2, b),
-        'lower': jnp.minimum(m - z * sd, b),
-        'upper': jnp.minimum(m + z * sd, b),
-    }
-
-
-def clipped_lognormal_band_stats(m: Array, sd: Array, b: Array,
-                                 interval_prob: float = 0.95) -> dict[str, Array]:
-    """
-    Mean and central interval of Y = min(exp(X), exp(b)), X ~ N(m, sd^2),
-    elementwise. All values are returned on the log scale (log E[Y] and the
-    log of the interval endpoints), which avoids overflow.
-    """
-    from uncprop.utils.distribution import log_clipped_lognormal_mean
-
-    m, sd, b = jnp.asarray(m), jnp.asarray(sd), jnp.asarray(b)
-    z = norm.ppf(1 - (1 - interval_prob) / 2)
-    return {
-        'mean': log_clipped_lognormal_mean(m, sd**2, b),
-        'lower': jnp.minimum(m - z * sd, b),
-        'upper': jnp.minimum(m + z * sd, b),
-    }
-
-
 def format_log10_axis(ax: Axes, axis: str = 'y', max_ticks: int = 5):
     """
     Format an axis whose data are natural-log values so that ticks land on
@@ -405,4 +370,132 @@ def plot_lognorm_1d(x: Array,
                                     colors=colors, points=points, true_y=true_y,
                                     interval_alpha=interval_alpha, ax=ax)
     format_log10_axis(ax, axis='y')
+    return fig, ax
+
+
+# -----------------------------------------------------------------------------
+# 2-D plots on a grid
+# -----------------------------------------------------------------------------
+
+def plot_2d_heatmap(X, Y, Z, dim_names, title=None, points=None, ax=None):
+    if ax is None:
+        fig, ax = plt.subplots()
+    else:
+        fig = ax.figure
+
+    # pcolormesh expects X, Y, Z of shape (ny, nx)
+    pcm = ax.pcolormesh(X, Y, Z, shading='auto')
+
+    # optionally add points
+    if points is not None:
+        points = np.atleast_2d(points)
+        ax.plot(points[:,0], points[:,1], 'o')
+
+    fig.colorbar(pcm, ax=ax)
+    ax.set_xlabel(dim_names[0])
+    ax.set_ylabel(dim_names[1])
+    ax.set_title(title)
+
+    return fig, ax
+
+
+def plot_2d_mask(mask: Array, 
+                 grid_shape: tuple[int, int],
+                 prob_idx: ArrayLike | None = None):
+    """
+    Plots coverage mask, as returned by get_grid_coverage_mask()
+    """
+
+    if mask.ndim != 3:
+        raise ValueError('mask should be 3d, as returned by `get_grid_coverage_mask()`.')
+    if prob_idx is not None:
+        prob_idx = jnp.atleast_1d(prob_idx)
+        mask = mask[:, prob_idx, :]
+
+    n, m, d = mask.shape
+    d1, d2 = grid_shape
+    if d != d1 * d2:
+        raise ValueError(f'Grid shape {grid_shape} and flat mask length {d} disagree.')
+    
+    fig, axs = plt.subplots(nrows=n, ncols=m)
+    axs = np.atleast_2d(axs)
+
+    for i in range(n):
+        for j in range(m):
+            ax = axs[i,j]
+            mask_grid = mask[i,j,:].reshape(d1, d2).astype(int)
+            ax.imshow(mask_grid, origin='lower', interpolation='nearest')
+    
+    return fig, axs
+
+
+def plot_2d_kde(samp, flat_grid, low, high, contours=True, gridsize=200):
+    """
+    Plot a 2D kernel density estimate as a heatmap, with optional contours.
+
+    Parameters
+    ----------
+    samp : array_like, shape (n, 2)
+        Samples from a 2D distribution.
+    low : array_like, shape (2,)
+        Lower bounds of the support (x_min, y_min).
+    high : array_like, shape (2,)
+        Upper bounds of the support (x_max, y_max).
+    contours : bool, default=True
+        Whether to overlay contour lines on the heatmap.
+    gridsize : int, default=200
+        Number of grid points per dimension used for the KDE evaluation.
+
+    Returns
+    -------
+    fig : matplotlib.figure.Figure
+        The created figure.
+    ax : matplotlib.axes.Axes
+        The created axes.
+    """
+    samp = np.asarray(samp)
+    low = np.asarray(low)
+    high = np.asarray(high)
+
+    if samp.ndim != 2 or samp.shape[1] != 2:
+        raise ValueError("samp must have shape (n, 2)")
+    if low.shape != (2,) or high.shape != (2,):
+        raise ValueError("low and high must have shape (2,)")
+
+    # Create evaluation grid
+    x = np.linspace(low[0], high[0], gridsize)
+    y = np.linspace(low[1], high[1], gridsize)
+    xx, yy = np.meshgrid(x, y)
+    grid = np.vstack([xx.ravel(), yy.ravel()])
+
+    # Fit KDE and evaluate on grid
+    kde = gaussian_kde(samp.T)
+    zz = kde(grid).reshape(gridsize, gridsize)
+
+    # Plot
+    fig, ax = plt.subplots()
+
+    im = ax.imshow(
+        zz,
+        origin="lower",
+        extent=(low[0], high[0], low[1], high[1]),
+        aspect="auto",
+    )
+
+    if contours:
+        ax.contour(
+            xx,
+            yy,
+            zz,
+            levels=10,
+            linewidths=1.0,
+        )
+
+    ax.set_xlim(low[0], high[0])
+    ax.set_ylim(low[1], high[1])
+    ax.set_xlabel("x")
+    ax.set_ylabel("y")
+
+    fig.colorbar(im, ax=ax, label="Density")
+
     return fig, ax

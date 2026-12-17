@@ -19,19 +19,27 @@ source .venv/bin/activate
 
 ## Organization
 
+The terminology: an *emulator* is the predictive model that is fit (e.g. a Gaussian process); a *surrogate* is anything built from an emulator, such as the random posterior it induces.
+
 ### `uncprop/`
-The core code underlying the experiments.
-- `core/` — Inverse problem and probability distribution abstractions; MCMC samplers written in the [blackjax](https://blackjax-devs.github.io/blackjax/) style; the `GPJaxSurrogate` wrapper around [gpjax](https://docs.jaxgaussianprocesses.com/); random measures induced by GP surrogates.
-- `expected_posterior/` — Trajectory models of an emulator and the predictive process.
-- `models/` — The problems: a mechanistic model, a statistical inverse problem and emulator fitting. Contains `frequency/`, `vsem/` and `elliptic_pde/`.
-- `utils/` — Experiment replicate framework; gpjax extensions (vectorized multi-output GP fitting); helpers for plotting, Gaussian computations and uniform grids.
+The library, in layers. A module imports only from its own layer or the layers listed for it (`tests/test_import_layers.py` checks this).
+
+| package | contents | may import |
+|---|---|---|
+| `utils/` | types, RNG seeds, the experiment driver (`Experiment`, `Replicate`), plotting | nothing in `uncprop` |
+| `methods/probability/` | distributions, Gaussian computations, grids, the Bayesian inverse problem | `utils` |
+| `methods/emulator/` | the emulator interface, designs, trajectory models; `gaussian_process/` holds the GP emulator, its covariance and mean functions, fitting, GP trajectory models and the predictive process | `probability`, `utils` |
+| `methods/inference/` | generic MCMC for any `Distribution` (`mcmc/`) | `probability`, `utils` |
+| `methods/surrogate/` | surrogate distributions (the random measure induced by an emulator), the plug-in mean and EUP approximations, EUP-vs-EP diagnostics | the layers above |
+| `methods/surrogate_inference/` | computing or sampling approximations of a surrogate distribution, such as the expected posterior | all of `methods`, `utils` |
+| `problems/` | the inverse problems: `angular_frequency/`, `ecosystem_model/` (VSEM), `elliptic_pde/`; each has its inverse problem, emulator fitting and, where needed, a forward model | `methods`, `utils` |
 
 ### `experiments/`
-- `frequency/` — The frequency-estimation experiment (EUP vs EP). `runner.py` is the entry point; `submit_runner.sh` submits it to the cluster.
-- `toy1d/` — Figures for the review paper (see below).
+- `eup_vs_ep/` — The frequency-estimation experiment (EUP vs EP). `runner.py` is the entry point; `submit_runner.sh` submits it to the cluster.
+- `review_paper/` — Figures for the review paper (see below).
 
 ### `tests/`
-Unit tests, and smoke tests that run the problems and experiments at reduced scale.
+Mirrors `uncprop/` (`tests/methods/`, `tests/problems/`), plus `tests/experiments/` with smoke tests that run the experiments at reduced scale.
 
 ## Running Tests
 ```bash
@@ -55,7 +63,7 @@ The README at that tag describes how to run those experiments.
 
 ### Frequency-estimation experiment
 
-From `experiments/frequency/`:
+From `experiments/eup_vs_ep/`:
 ```bash
 python runner.py --arm loglik --n-design 6 --reps 0 30           # one setup, a range of replicates
 python runner.py --task-id 17 --rep-chunk-size 50                # one cluster array task
@@ -65,4 +73,4 @@ See the docstring of `runner.py` for all options. Outputs go to `out/<experiment
 
 ### Review paper
 
-The notebook `experiments/toy1d/toy_1d_example.ipynb` generates the 1d figures of [Surrogate-Based Bayesian Inference: Uncertainty Quantification and Active Learning](https://arxiv.org/abs/2603.13646). Run it from `experiments/toy1d/`.
+The notebook `experiments/review_paper/toy_1d_example.ipynb` generates the 1d figures of [Surrogate-Based Bayesian Inference: Uncertainty Quantification and Active Learning](https://arxiv.org/abs/2603.13646). Run it from `experiments/review_paper/`.
