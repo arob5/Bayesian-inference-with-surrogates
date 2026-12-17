@@ -63,7 +63,8 @@ class PredictiveProcess(FiniteRankTrajectory):
         nodes = jnp.asarray(nodes).reshape(-1, gp.input_dim)
         self._gp = gp
         self._nodes = nodes
-        self._node_set = _node_conditioning_set(gp, nodes, conditioning_threshold)
+        self._node_conditioning_set = _construct_node_conditioning_set(
+            gp, nodes, conditioning_threshold)
         super().__init__(mean_function=lambda x: gp.mean(x)[:, 0],
                          feature_map=self.feature_map,
                          output_dim=gp.output_dim,
@@ -83,7 +84,9 @@ class PredictiveProcess(FiniteRankTrajectory):
         Returns:
             Array of shape (q, B).
         """
-        return self._gp.whitened_conditioning_cross_covariance(x, given=self._node_set)[..., 0]
+        Lcinv_cux = self._gp.whitened_conditioning_cross_covariance(
+            x, given=self._node_conditioning_set)
+        return Lcinv_cux[..., 0]
 
     def captured_variance(self, x: ArrayLike) -> Array:
         r"""The fraction of the latent variance the predictive process represents,
@@ -99,20 +102,39 @@ class PredictiveProcess(FiniteRankTrajectory):
             Array of shape (q, m).
         """
         latent_variance = self._gp.variance(x, include_nugget=False)
-        Lcinv_cux = self._gp.whitened_conditioning_cross_covariance(x, given=self._node_set)
+        Lcinv_cux = self._gp.whitened_conditioning_cross_covariance(
+            x, given=self._node_conditioning_set)
         represented_variance = jnp.sum(jnp.square(Lcinv_cux), axis=1)
         positive = latent_variance > 0
         ratio = represented_variance / jnp.where(positive, latent_variance, 1.0)
         return jnp.where(positive, jnp.clip(ratio, 0.0, 1.0), 1.0)
 
 
-def _node_conditioning_set(gp: GPJaxSurrogate, nodes: Array,
-                           conditioning_threshold: float) -> GPConditioningSet:
-    r"""The conditioning set of the nodes, added one at a time.
+def _construct_node_conditioning_set(gp: GPJaxSurrogate, nodes: Array,
+                                     conditioning_threshold: float) -> GPConditioningSet:
+    r"""Build the conditioning set whose factor L_u defines the predictive process.
 
-    Node u_i is added for the outputs whose conditional variance given the
-    earlier nodes exceeds eps k(u_i, u_i), with f(u_i) set to its conditional
-    mean (so the set's whitened values are all 0).
+    The nodes u_1, ..., u_B are added to an empty set in order with
+    `GPJaxSurrogate.condition_on`. For each output, node u_i is conditioned on
+    only if its conditional variance given the earlier nodes kept for that
+    output exceeds eps k(u_i, u_i); otherwise it is redundant for that output
+    and is skipped. Per output, the result therefore satisfies
+
+        L_u L_u^T = c(u_kept, u_kept),
+
+    with identity rows for the skipped nodes, and the set's `conditioned`
+    mask records which nodes each output kept. The predictive process uses
+    only this factor, through Phi(x)^T = L_u^{-1} c(u, x). The values are not
+    used: each f(u_i) is set to its conditional mean, so the set's whitened
+    values are all 0.
+
+    Args:
+        gp: the emulator.
+        nodes: the nodes u, shape (B, d).
+        conditioning_threshold: eps.
+
+    Returns:
+        A `GPConditioningSet` with room for B points, containing every node.
     """
     def add_node(given, node):
         conditional_variance = gp.variance(node, include_nugget=False, given=given)[:, 0]
