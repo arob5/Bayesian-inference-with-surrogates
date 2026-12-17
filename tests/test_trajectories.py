@@ -28,7 +28,7 @@ from uncprop.expected_posterior.trajectories import (
     JITTrajectory,
 )
 
-from gp_helpers import build_gp
+from gp_helpers import small_gp_2d
 
 N_MC = 20_000
 MC_TOLERANCE = 5.0
@@ -40,11 +40,7 @@ MC_TOLERANCE = 5.0
 
 @pytest.fixture(scope='module')
 def gp():
-    """A GP on [0, 1]^2 with q = 2 outputs, n = 10, fixed hyperparameters."""
-    X = np.asarray(jr.uniform(jr.key(0), (10, 2)))
-    Y = np.stack([np.sin(3 * X[:, 0]) + X[:, 1], np.cos(2 * X[:, 1]) * X[:, 0]], axis=1)
-    return build_gp(X, Y, lengthscale=[[0.3, 0.4], [0.5, 0.3]], variance=[1.0, 2.0],
-                    mean_const=[0.1, -0.2], obs_sd=[0.1, 0.05])
+    return small_gp_2d()
 
 
 @pytest.fixture(scope='module')

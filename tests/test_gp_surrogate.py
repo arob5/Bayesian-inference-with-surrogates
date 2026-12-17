@@ -452,6 +452,21 @@ def test_condition_on_leaves_set_unchanged_when_full_or_nothing_conditioned(
             np.testing.assert_array_equal(new_field, old_field)
 
 
+def test_whitened_conditioning_cross_covariance_matches_dense(synthetic, conditioning_points):
+    """V(x1)^T V(x2) = c(x1, u) c(u, u)^{-1} c(u, x2)."""
+    gp, _, x1, x2 = synthetic
+    u, fu = conditioning_points
+    given = conditioned_set(gp, u, fu, max_points=4)
+    Lcinv_cux1 = gp.whitened_conditioning_cross_covariance(x1, given=given)
+    Lcinv_cux2 = gp.whitened_conditioning_cross_covariance(x2, given=given)
+    assert Lcinv_cux1.shape == (gp.output_dim, 4, x1.shape[0])
+    node_cov = np.asarray(gp.covariance(u, include_nugget=False))
+    cross_1, cross_2 = np.asarray(gp.cross_covariance(x1, u)), np.asarray(gp.cross_covariance(x2, u))
+    expected = np.stack([cross_1[j] @ np.linalg.solve(node_cov[j], cross_2[j].T)
+                         for j in range(gp.output_dim)])
+    assert_close(jnp.einsum('qkm,qkl->qml', Lcinv_cux1, Lcinv_cux2), expected, rtol=1e-8)
+
+
 def test_condition_on_jit_matches_eager(synthetic, conditioning_points):
     gp, _, x1, _ = synthetic
     u, fu = conditioning_points
