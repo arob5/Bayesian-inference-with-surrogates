@@ -1,7 +1,7 @@
 """
-Generate the reference fixtures used by tests/test_gp_surrogate.py.
+Generate the reference fixtures used by tests/methods/emulator/gaussian_process/test_gp.py.
 
-The fixtures record the outputs of the GPJaxSurrogate implementation that
+The fixtures record the outputs of the GPEmulator implementation that
 preceded the Cholesky-based rewrite (commit dde2b04). This script uses that
 old API, so it only runs on a checkout of that commit:
 
@@ -10,7 +10,7 @@ old API, so it only runs on a checkout of that commit:
 
 It writes two files:
 
-gp_surrogate_reference.npz
+gp_reference.npz
     Frequency problem (key 2026), 8 design points, jitter 1e-6. For each of
     the 'loglik', 'clip' and 'fwd' surrogates: the fitted hyperparameters,
     the design, and at 7 test inputs the old predictive mean and covariance
@@ -34,10 +34,10 @@ import jax.random as jr
 from uncprop.problems.angular_frequency.inverse_problem import generate_frequency_inv_prob_rep
 from uncprop.problems.angular_frequency.emulator import (
     construct_frequency_design,
-    fit_frequency_surrogate,
+    fit_frequency_emulator,
 )
 from uncprop.problems.ecosystem_model.inverse_problem import generate_vsem_inv_prob_rep
-from uncprop.problems.ecosystem_model.emulator import fit_vsem_surrogate
+from uncprop.problems.ecosystem_model.emulator import fit_vsem_emulator
 from uncprop.methods.probability.grid import Grid
 
 out_dir = Path(sys.argv[1])
@@ -52,8 +52,8 @@ jitter = 1e-6
 
 res = dict(commit=commit, x=np.asarray(x), jitter=jitter)
 for tag in ('loglik', 'clip', 'fwd'):
-    surr, info = fit_frequency_surrogate(posterior, design_fwd, tag, jitter=jitter)
-    gp = surr.surrogate
+    surr, info = fit_frequency_emulator(posterior, design_fwd, tag, jitter=jitter)
+    gp = surr.emulator
     pred = gp.predict(x)
     p = f'{tag}_'
     res[p + 'X'] = np.asarray(gp.design.X)
@@ -62,9 +62,9 @@ for tag in ('loglik', 'clip', 'fwd'):
         res[p + k] = np.asarray(info[k])
     res[p + 'pred_mean'] = np.asarray(pred.mean)
     res[p + 'pred_cov'] = np.asarray(pred.cov)
-    res[p + 'plugin'] = np.asarray(surr.expected_surrogate_approx().log_density(x))
-    res[p + 'eup'] = np.asarray(surr.expected_density_approx().log_density(x))
-np.savez(out_dir / 'gp_surrogate_reference.npz', **res)
+    res[p + 'plugin'] = np.asarray(surr.plug_in_mean_posterior().log_density(x))
+    res[p + 'eup'] = np.asarray(surr.expected_unnormalized_posterior().log_density(x))
+np.savez(out_dir / 'gp_reference.npz', **res)
 
 # --- VSEM N = 16: the ill-conditioned case ---
 inverse_problem_settings = dict(par_names=('av', 'veg_init'), n_windows=12,
@@ -74,15 +74,15 @@ rep_idx, n_design, jitter = 0, 16, 1e-2
 rep_key = jr.split(jr.key(9768565), 100)[rep_idx]   # experiments/vsem/runner.py
 key_inv, key_surr = jr.split(rep_key, 2)
 posterior = generate_vsem_inv_prob_rep(key=key_inv, **inverse_problem_settings)
-surr, _ = fit_vsem_surrogate(key=key_surr, posterior=posterior, n_design=n_design,
-                             surrogate_tag='gp', design_method='lhc', jitter=jitter,
-                             verbose=False)
+surr, _ = fit_vsem_emulator(key=key_surr, posterior=posterior, n_design=n_design,
+                            surrogate_tag='gp', design_method='lhc', jitter=jitter,
+                            verbose=False)
 grid = Grid(low=posterior.support[0], high=posterior.support[1], n_points_per_dim=[50, 50],
             dim_names=posterior.prior.par_names)
-eup = np.asarray(surr.expected_density_approx().log_density(grid.flat_grid)).ravel()
+eup = np.asarray(surr.expected_unnormalized_posterior().log_density(grid.flat_grid)).ravel()
 assert np.isnan(eup).any()
 
-gp = surr.surrogate
+gp = surr.emulator
 kernel = gp.gp.prior.kernel
 np.savez(out_dir / 'vsem_n16_ill_conditioned.npz',
          commit=commit, rep_idx=rep_idx, jitter=jitter, x=np.asarray(grid.flat_grid),

@@ -12,12 +12,12 @@ import jax.numpy as jnp
 import jax.random as jr
 
 from uncprop.problems.ecosystem_model.inverse_problem import generate_vsem_inv_prob_rep
-from uncprop.problems.ecosystem_model.emulator import fit_vsem_surrogate
+from uncprop.problems.ecosystem_model.emulator import fit_vsem_emulator
 
 
 def assert_finite_approximations(surrogate_distribution, points):
-    for approximation in (surrogate_distribution.expected_surrogate_approx(include_nugget=True),
-                          surrogate_distribution.expected_density_approx(include_nugget=True)):
+    for approximation in (surrogate_distribution.plug_in_mean_posterior(include_nugget=True),
+                          surrogate_distribution.expected_unnormalized_posterior(include_nugget=True)):
         assert bool(jnp.all(jnp.isfinite(approximation.log_density(points))))
 
 
@@ -28,8 +28,8 @@ def test_vsem_problem():
                                            observed_variable='lai',
                                            noise_cov_tril=jnp.identity(12))
     for tag in ('gp', 'clip_gp'):
-        surrogate_distribution, _ = fit_vsem_surrogate(key=key_emulator, surrogate_tag=tag,
-                                                       posterior=posterior, n_design=8,
-                                                       design_method='lhc', verbose=False)
-        assert surrogate_distribution.surrogate.design.X.shape == (8, 2)
+        surrogate_distribution, _ = fit_vsem_emulator(key=key_emulator, surrogate_tag=tag,
+                                                      posterior=posterior, n_design=8,
+                                                      design_method='lhc', verbose=False)
+        assert surrogate_distribution.emulator.design.X.shape == (8, 2)
         assert_finite_approximations(surrogate_distribution, posterior.prior.sample(key_points, 5))

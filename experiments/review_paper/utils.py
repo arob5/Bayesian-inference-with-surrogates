@@ -43,7 +43,7 @@ from uncprop.methods.surrogate.distribution import (
     LogDensClippedGPSurrogate,
 )
 from uncprop.methods.emulator.design import construct_design
-from uncprop.methods.emulator.gaussian_process.gp import GPJaxSurrogate
+from uncprop.methods.emulator.gaussian_process.gp import GPEmulator
 from uncprop.utils.plot import set_plot_theme, smart_subplots, plot_gp_1d, plot_marginal_pred_1d
 
 
@@ -72,7 +72,7 @@ class SurrogatePost1d:
     
     def __post_init__(self):
         key_samp, key_ep = jr.split(self.key)
-        self.surrogate_pred = self.post_em.surrogate.predict(self.grid.flat_grid, include_nugget=True)
+        self.surrogate_pred = self.post_em.emulator.predict(self.grid.flat_grid, include_nugget=True)
         self.lpost_samp = self.post_em.sample_lpost(key_samp, self.grid.flat_grid, self.n_mc)
         self.density_grid = get_density_grid(key_ep, self.post_em, self.grid, self.post_true)
 
@@ -121,7 +121,7 @@ class SurrogatePost1d:
                                         mean=stats['mean'],
                                         lower=stats['lower'],
                                         upper=stats['upper'],
-                                        points=self.post_em.surrogate.design.X,
+                                        points=self.post_em.emulator.design.X,
                                         true_y=post_true.ravel(),
                                         colors=gp_colors,
                                         ax=ax)
@@ -136,7 +136,7 @@ class SurrogatePost1d:
         # posterior approximation plot
         fig, ax = self.density_grid.plot(normalized=True, 
                                          log_scale=False, 
-                                         points=self.post_em.surrogate.design.X,
+                                         points=self.post_em.emulator.design.X,
                                          colors=post_colors,
                                          ax=ax)
         
@@ -148,7 +148,7 @@ class SurrogatePost1d:
 
 
 def wrap_gp(gp, design, jitter):
-    """Wrap single output gpjax GP as batch GPJaxSurrogate object"""
+    """Wrap single output gpjax GP as batch GPEmulator object"""
     ker = gp.prior.kernel
     batched_kernel = BatchedRBF(batch_dim=1, input_dim=ker.n_dims,
                                 lengthscale=ker.lengthscale,
@@ -156,7 +156,7 @@ def wrap_gp(gp, design, jitter):
     batched_gp_prior = gpx.gps.Prior(mean_function=gp.prior.mean_function,
                                      kernel=batched_kernel)
     batched_gp_post = batched_gp_prior * gp.likelihood
-    return GPJaxSurrogate(gp=batched_gp_post, design=design, jitter=jitter)
+    return GPEmulator(gp=batched_gp_post, design=design, jitter=jitter)
 
 
 def get_density_grid(key: PRNGKey,
@@ -165,8 +165,8 @@ def get_density_grid(key: PRNGKey,
                      post_true: Posterior):
     dists = {
         'exact': post_true,
-        'mean': post_em.expected_surrogate_approx(include_nugget=True),
-        'eup': post_em.expected_density_approx(include_nugget=True),
+        'mean': post_em.plug_in_mean_posterior(include_nugget=True),
+        'eup': post_em.expected_unnormalized_posterior(include_nugget=True),
         'ep': post_em.expected_normalized_density_approx(key, grid=grid)
     }
 
@@ -182,9 +182,9 @@ class FwdModelGaussianSurrogateGrid(FwdModelGaussianSurrogate):
     
     Defines method to approximate EP over a grid.
     """
-    def sample_surrogate_pred(self, key, input, n=1, *, include_nugget):
+    def sample_emulator_prediction(self, key, input, n=1, *, include_nugget):
         """The 1d toy has a single forward-model output: drop the output axis, (n, n_x)."""
-        return super().sample_surrogate_pred(key, input, n, include_nugget=include_nugget)[:, 0, :]
+        return super().sample_emulator_prediction(key, input, n, include_nugget=include_nugget)[:, 0, :]
 
     def expected_normalized_density_approx(self,
                                            key,
@@ -194,7 +194,7 @@ class FwdModelGaussianSurrogateGrid(FwdModelGaussianSurrogate):
                                            **method_kwargs):
 
         cell_area = grid.cell_area
-        input_dim = self.surrogate.input_dim
+        input_dim = self.emulator.input_dim
         y = self.y
         noise_cov_tril = self.noise_cov_tril
 
@@ -219,7 +219,7 @@ class FwdModelGaussianSurrogateGrid(FwdModelGaussianSurrogate):
 
     def sample_lpost(self, key, x, n=1):
         """Sample realizations of unnormalized log-posterior surrogate at finite set of points"""
-        fwd_samp = self.sample_surrogate_pred(key, x, n=n, include_nugget=True) # (n, n_x)
+        fwd_samp = self.sample_emulator_prediction(key, x, n=n, include_nugget=True) # (n, n_x)
         return self.log_dens_from_target(x, fwd_samp) 
     
 
@@ -248,7 +248,7 @@ def plot_log_dens_surrogate_fwd(post_em_1d: SurrogatePost1d,
                                     mean=log_dens_mean.ravel(),
                                     lower=stats['lower'],
                                     upper=stats['upper'],
-                                    points=post_em.surrogate.design.X,
+                                    points=post_em.emulator.design.X,
                                     true_y=lpost_true,
                                     colors=gp_colors,
                                     ax=ax)
@@ -278,7 +278,7 @@ def plot_dens_surrogate_fwd(post_em_1d: SurrogatePost1d,
                                     mean=jnp.exp(post_em_1d.density_grid.log_dens_grid['eup']),
                                     lower=jnp.exp(stats['lower']),
                                     upper=jnp.exp(stats['upper']),
-                                    points=post_em.surrogate.design.X,
+                                    points=post_em.emulator.design.X,
                                     true_y=jnp.exp(lpost_true),
                                     colors=gp_colors,
                                     ax=ax, **kwargs)
@@ -303,10 +303,10 @@ class LogDensGPSurrogateGrid(LogDensGPSurrogate):
                                            **method_kwargs):
         
             cell_area = grid.cell_area
-            input_dim = self.surrogate.input_dim
+            input_dim = self.emulator.input_dim
 
             def log_dens(x):
-                log_post_samp = self.sample_surrogate_pred(key, x, n=n_mc, include_nugget=True) # (n_mc, n_x)
+                log_post_samp = self.sample_emulator_prediction(key, x, n=n_mc, include_nugget=True) # (n_mc, n_x)
                 return estimate_ep_grid(log_post_samp, cell_area=cell_area)
 
             return DistributionFromDensity(log_dens=log_dens, dim=input_dim)
@@ -316,7 +316,7 @@ class LogDensGPSurrogateGrid(LogDensGPSurrogate):
 
     def sample_lpost(self, key, x, n=1):
         """Sample realizations of unnormalized log-posterior surrogate at finite set of points"""
-        return self.sample_surrogate_pred(key, x, n=n, include_nugget=True) # (n, n_x)
+        return self.sample_emulator_prediction(key, x, n=n, include_nugget=True) # (n, n_x)
     
 
 def plot_lognorm_surrogate(post_em_1d: SurrogatePost1d,
@@ -325,7 +325,7 @@ def plot_lognorm_surrogate(post_em_1d: SurrogatePost1d,
                            ax=None, **kwargs):
     x = post_em_1d.grid.flat_grid
     surrogate_pred = post_em_1d.surrogate_pred
-    design = post_em_1d.post_em.surrogate.design
+    design = post_em_1d.post_em.emulator.design
 
     return plot_lognorm_1d(x=x.ravel(),
                            mean=surrogate_pred.mean[0],
@@ -354,7 +354,7 @@ class LogDensClippedGPSurrogateGrid(LogDensClippedGPSurrogate):
                                            **method_kwargs):
         
             cell_area = grid.cell_area
-            input_dim = self.surrogate.input_dim
+            input_dim = self.emulator.input_dim
 
             def log_dens(x):
                 log_post_samp = self.sample_lpost(key, x, n=n_mc) # (n_mc, n_x)
@@ -367,7 +367,7 @@ class LogDensClippedGPSurrogateGrid(LogDensClippedGPSurrogate):
 
     def sample_lpost(self, key, x, n=1):
         """Sample realizations of unnormalized log-posterior surrogate at finite set of points"""
-        return self.sample_surrogate_pred(key, x, n=n, include_nugget=True) # (n, n_x)
+        return self.sample_emulator_prediction(key, x, n=n, include_nugget=True) # (n, n_x)
 
 
 def plot_clipped_gp_surrogate(post_em_1d: SurrogatePost1d,
@@ -376,7 +376,7 @@ def plot_clipped_gp_surrogate(post_em_1d: SurrogatePost1d,
                               ax=None, **kwargs):
     x = post_em_1d.grid.flat_grid
     gp_pred = post_em_1d.surrogate_pred
-    design = post_em_1d.post_em.surrogate.design
+    design = post_em_1d.post_em.emulator.design
     upper_bound_fn = post_em_1d.post_em._log_dens_upper_bound
     lpost_true = post_em_1d.post_true.log_density(x)
 
@@ -400,7 +400,7 @@ def plot_clipped_lnp_surrogate(post_em_1d: SurrogatePost1d,
                                ax=None, **kwargs):
     x = post_em_1d.grid.flat_grid
     gp_pred = post_em_1d.surrogate_pred
-    design = post_em_1d.post_em.surrogate.design
+    design = post_em_1d.post_em.emulator.design
     upper_bound_fn = post_em_1d.post_em._log_dens_upper_bound
     lpost_true = post_em_1d.post_true.log_density(x)
 
@@ -542,7 +542,7 @@ def plot_gp_surrogate(post_em_1d: SurrogatePost1d,
     """
     x = post_em_1d.grid.flat_grid
     surrogate_pred = post_em_1d.surrogate_pred
-    design = post_em_1d.post_em.surrogate.design
+    design = post_em_1d.post_em.emulator.design
 
     fig_em, ax_em = plot_gp_1d(x=x.ravel(),
                                mean=surrogate_pred.mean[0],
@@ -616,8 +616,8 @@ def plot_pw_acq_multi_target(key: PRNGKey,
 
     # emulator predictive samples
     grid = post_em_1d.grid
-    samp = post_em_1d.post_em.sample_surrogate_pred(key, grid.flat_grid, n=n_mc, include_nugget=True)
-    X = post_em_1d.post_em.surrogate.design.X
+    samp = post_em_1d.post_em.sample_emulator_prediction(key, grid.flat_grid, n=n_mc, include_nugget=True)
+    X = post_em_1d.post_em.emulator.design.X
 
     n_plots = 4
     if ax is None:

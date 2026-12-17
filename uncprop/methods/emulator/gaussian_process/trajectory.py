@@ -9,7 +9,7 @@ from typing import Any, NamedTuple
 import jax.numpy as jnp
 import jax.random as jr
 
-from uncprop.methods.emulator.gaussian_process.gp import GPConditioningSet, GPJaxSurrogate
+from uncprop.methods.emulator.gaussian_process.gp import GPConditioningSet, GPEmulator
 from uncprop.utils.types import Array, ArrayLike, PRNGKey
 
 
@@ -34,7 +34,7 @@ class JITTrajectory:
     r"""
     Exact trajectories f ~ nu of the latent GP posterior, realized one query at a time.
 
-    Notation follows `GPJaxSurrogate`. The state holds the values f(u) realized
+    Notation follows `GPEmulator`. The state holds the values f(u) realized
     so far, as a `GPConditioningSet`. A query at x draws
 
         f(x) = mean(x | f(u)) + sd(x | f(u)) xi,        xi ~ N(0, 1),
@@ -63,7 +63,7 @@ class JITTrajectory:
     """
 
     def __init__(self,
-                 gp: GPJaxSurrogate,
+                 gp: GPEmulator,
                  max_conditioning_points: int,
                  conditioning_threshold: float = 1e-8):
         """
@@ -148,7 +148,7 @@ class IndependentMarginals:
     is what the MCwM and pseudo-marginal heuristics do. The model is stateless.
     """
 
-    def __init__(self, gp: GPJaxSurrogate, *, include_nugget: bool):
+    def __init__(self, gp: GPEmulator, *, include_nugget: bool):
         """
         Args:
             gp: the emulator.

@@ -13,12 +13,12 @@ import jax.random as jr
 
 from uncprop.methods.surrogate.distribution import FwdModelGaussianSurrogate
 from uncprop.problems.elliptic_pde.inverse_problem import PDESettings, generate_pde_inv_prob_rep
-from uncprop.problems.elliptic_pde.emulator import fit_pde_surrogate
+from uncprop.problems.elliptic_pde.emulator import fit_pde_emulator
 
 
 def assert_finite_approximations(surrogate_distribution, points):
-    for approximation in (surrogate_distribution.expected_surrogate_approx(include_nugget=True),
-                          surrogate_distribution.expected_density_approx(include_nugget=True)):
+    for approximation in (surrogate_distribution.plug_in_mean_posterior(include_nugget=True),
+                          surrogate_distribution.expected_unnormalized_posterior(include_nugget=True)):
         assert bool(jnp.all(jnp.isfinite(approximation.log_density(points))))
 
 
@@ -29,8 +29,8 @@ def test_elliptic_pde_problem():
                                               noise_cov=1e-4 * jnp.identity(len(obs_locations)),
                                               n_kl_modes=6, obs_locations=obs_locations,
                                               settings=PDESettings())
-    design, emulator, _, _ = fit_pde_surrogate(key=key_emulator, posterior=posterior, n_design=8,
-                                               design_method='lhc', num_iters=50)
+    design, emulator, _, _ = fit_pde_emulator(key=key_emulator, posterior=posterior, n_design=8,
+                                              design_method='lhc', num_iters=50)
     assert design.X.shape == (8, 6) and emulator.output_dim == len(obs_locations)
     surrogate_distribution = FwdModelGaussianSurrogate(
         gp=emulator, log_prior=posterior.prior.log_density, y=posterior.likelihood.observation,

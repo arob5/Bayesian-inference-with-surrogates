@@ -8,20 +8,20 @@ from uncprop.utils.types import Array, ArrayLike, PRNGKey
 from uncprop.methods.probability.inverse_problem import Posterior
 from uncprop.methods.emulator.gaussian_process.fitting import construct_gp, train_gp_hyperpars
 from uncprop.methods.emulator.gaussian_process.covariance_functions import BatchedRBF
-from uncprop.methods.emulator.gaussian_process.gp import GPJaxSurrogate
+from uncprop.methods.emulator.gaussian_process.gp import GPEmulator
 from uncprop.methods.surrogate.distribution import LogDensGPSurrogate, LogDensClippedGPSurrogate
 from uncprop.methods.emulator.design import construct_design
 
 
-def fit_vsem_surrogate(key: PRNGKey,
-                       surrogate_tag: str,
-                       posterior: Posterior,
-                       n_design: int,
-                       design_method: str,
-                       gp_train_args: dict | None = None,
-                       verbose: bool = True,
-                       jitter: float = 0.0) -> tuple[LogDensGPSurrogate | LogDensClippedGPSurrogate, dict]:
-    """ Top-level function for fitting VSEM log posterior surrogate
+def fit_vsem_emulator(key: PRNGKey,
+                      surrogate_tag: str,
+                      posterior: Posterior,
+                      n_design: int,
+                      design_method: str,
+                      gp_train_args: dict | None = None,
+                      verbose: bool = True,
+                      jitter: float = 0.0) -> tuple[LogDensGPSurrogate | LogDensClippedGPSurrogate, dict]:
+    """ Fit a GP emulator of the VSEM log posterior and return the surrogate distribution it induces
 
     Note that `posterior` represents the posterior of the exact inverse problem that 
     we are trying to approximate.
@@ -41,7 +41,7 @@ def fit_vsem_surrogate(key: PRNGKey,
                               prior_sampler=prior_sampler,
                               f=lambda x: posterior.log_density(x))
 
-    # fit log-posterior surrogate
+    # fit log-posterior emulator
     if design.in_dim != posterior.dim:
         raise ValueError(f'Design and posterior dim mismatch: {design.in_dim} vs {posterior.dim}')
     if gp_train_args is None:
@@ -52,7 +52,7 @@ def fit_vsem_surrogate(key: PRNGKey,
     if verbose:
         _print_gp_fit_info(gp, opt_info)
 
-    # wrap gpjax object as a GPJAXSurrogate
+    # wrap gpjax object as a GPEmulator
     ker = gp.prior.kernel
     batched_kernel = BatchedRBF(batch_dim=1, input_dim=ker.n_dims,
                                 lengthscale=ker.lengthscale,
@@ -60,23 +60,23 @@ def fit_vsem_surrogate(key: PRNGKey,
     batched_gp_prior = GPPrior(mean_function=gp.prior.mean_function,
                                kernel=batched_kernel)
     batched_gp_post = batched_gp_prior * gp.likelihood
-    log_density_surrogate = GPJaxSurrogate(gp=batched_gp_post, design=design, jitter=jitter)
+    log_density_emulator = GPEmulator(gp=batched_gp_post, design=design, jitter=jitter)
 
     # surrogate-induced posterior approximation
     if surrogate_tag == 'gp':
-        post_surrogate = LogDensGPSurrogate(log_dens=log_density_surrogate,
-                                            support=posterior.support)
+        surrogate_distribution = LogDensGPSurrogate(log_dens=log_density_emulator,
+                                                    support=posterior.support)
     elif surrogate_tag == 'clip_gp':
         def log_dens_upper_bound(x: ArrayLike) -> Array:
             return posterior.likelihood.log_density_upper_bound(x) + posterior.prior.log_density(x)
 
-        post_surrogate = LogDensClippedGPSurrogate(log_dens=log_density_surrogate,
-                                                   log_dens_upper_bound=log_dens_upper_bound,
-                                                   support=posterior.support)
+        surrogate_distribution = LogDensClippedGPSurrogate(log_dens=log_density_emulator,
+                                                           log_dens_upper_bound=log_dens_upper_bound,
+                                                           support=posterior.support)
     else:
         raise ValueError(f'Invalid surrogate tag: {surrogate_tag}')
     
-    return post_surrogate, opt_info
+    return surrogate_distribution, opt_info
 
 
 def _print_gp_fit_info(gp, opt_info):
